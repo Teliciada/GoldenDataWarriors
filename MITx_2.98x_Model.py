@@ -525,6 +525,11 @@ def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
 
     features = create_features(possession)
 
+    # Earlier model versions use the same leading features.
+    trained_feature_count = getattr(model, "n_features_in_", features.shape[-1])
+    if trained_feature_count in (11, 13, 15, 16):
+        features = features[..., :trained_feature_count]
+
     T = features.shape[0]
 
     defender_ids = possession["defender_ids"]
@@ -560,19 +565,65 @@ def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
 
 
 def create_features(possession):
-    """
-    Creates features for every defender-offensive player pair.
+    """Create features for each defender and offensive player.
 
-    Returns:
-        np.ndarray: Features for every defender-offensive player pair,
-                    shape (T, 5, 5, 11).
+    The first 11 features are the original spatial and temporal features.
+    The six new features are:
+        11: defender-to-offensive-player distance
+        12: defender-to-ideal-location distance
+        13: defender's distance rank for this offensive player
+        14: offensive player's distance rank for this defender
+        15: two or more defenders within five feet of the offensive player
+        16: two or more defenders within one foot of the offensive player
+
+    Distances are in feet. A rank of 1 means closest.
+    Returns an array with shape (T, 5, 5, 17).
     """
     spatial_features = create_spatial_features(possession)
     temporal_features = create_temporal_features(possession)
 
-    features = np.concatenate((spatial_features, temporal_features), axis=3)
+    T = spatial_features.shape[0]
+    n_defenders = spatial_features.shape[1]
+    n_offense = spatial_features.shape[2]
+    new_features = np.full((T, n_defenders, n_offense, 6), np.nan)
 
-    return features
+    for t in range(T):
+        # Convert the normalized x and y distances back to feet.
+        x_distance = spatial_features[t, :, :, 0] * COURT_SIZE_X
+        y_distance = spatial_features[t, :, :, 1] * COURT_SIZE_Y
+        distances = np.hypot(x_distance, y_distance)
+
+        for o in range(n_offense):
+            defender_distances = distances[:, o]
+            all_defenders_known = np.isfinite(defender_distances).all()
+            within_five_feet = np.sum(defender_distances <= 5)
+            within_one_foot = np.sum(defender_distances <= 1)
+
+            # Leave a flag as NaN if a missing position could change the answer.
+            if within_five_feet >= 2:
+                new_features[t, :, o, 4] = 1
+            elif all_defenders_known:
+                new_features[t, :, o, 4] = 0
+
+            if within_one_foot >= 2:
+                new_features[t, :, o, 5] = 1
+            elif all_defenders_known:
+                new_features[t, :, o, 5] = 0
+
+            for d in range(n_defenders):
+                distance = distances[d, o]
+                new_features[t, d, o, 0] = distance
+
+                ideal_x = spatial_features[t, d, o, 2] * COURT_SIZE_X
+                ideal_y = spatial_features[t, d, o, 3] * COURT_SIZE_Y
+                new_features[t, d, o, 1] = np.hypot(ideal_x, ideal_y)
+
+                if np.isfinite(distance):
+                    # Players at the same distance receive the same rank.
+                    new_features[t, d, o, 2] = 1 + np.sum(defender_distances < distance)
+                    new_features[t, d, o, 3] = 1 + np.sum(distances[d, :] < distance)
+
+    return np.concatenate((spatial_features, temporal_features, new_features), axis=3)
 
 
 def create_spatial_features(possession):
