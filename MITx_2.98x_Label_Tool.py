@@ -16,7 +16,7 @@ print("Data rows:", len(traj))
 
 team_map = {"1610612748": ("Miami", "(H)"), "1610612740": ("New Orleans", "(A)")}
 
-#event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
+event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
 #event = 452  # Holiday 2' Jump Bank Shot (9 PTS)
 #event = 549  # Wade 16' Fadeaway Jumper (15 PTS)
 #event = 556 # MISS Wade 6' Jump Bank Shot
@@ -25,7 +25,7 @@ team_map = {"1610612748": ("Miami", "(H)"), "1610612740": ("New Orleans", "(A)")
 #event = 200 # SUB: Wade FOR Udrih - same tracking data as event = 201 MISS Dragic 13' Turnaround Jump Shot and event = 202 Davis REBOUND (Off:2 Def:4)
 #event = 203 # Whiteside BLOCK (1 BLK),,MISS Davis 16' Jump Shot
 #event = 207 # MISS Gordon 25' 3PT Jump Shot
-event = 185
+#event = 185
 #event = 487
 #event = 489
 #event = 112
