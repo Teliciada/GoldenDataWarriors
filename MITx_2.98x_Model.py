@@ -565,77 +565,63 @@ def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
 
 
 def create_features(possession):
-    """Create features for every defender-offensive player pair.
+    """Create features for each defender and offensive player.
 
-    The first 11 values are the original spatial and temporal features.
-    The six added values are:
-        11: defender-to-opponent distance in feet
-        12: defender-to-ideal-spot distance in feet
-        13: defender's distance rank among defenders for this opponent
-        14: opponent's distance rank among offensive players for this defender
-        15: at least two defenders within five feet of this opponent
-        16: at least two defenders within one foot of this opponent
+    The first 11 features are the original spatial and temporal features.
+    The six new features are:
+        11: defender-to-offensive-player distance
+        12: defender-to-ideal-location distance
+        13: defender's distance rank for this offensive player
+        14: offensive player's distance rank for this defender
+        15: two or more defenders within five feet of the offensive player
+        16: two or more defenders within one foot of the offensive player
 
-    A rank of 1 means closest, and equal distances share a rank.
-    The distance thresholds include players exactly on the boundary.
-    Returns an array of shape (T, 5, 5, 17).
+    Distances are in feet. A rank of 1 means closest.
+    Returns an array with shape (T, 5, 5, 17).
     """
     spatial_features = create_spatial_features(possession)
     temporal_features = create_temporal_features(possession)
 
-    # Convert normalized x and y displacements back to feet. The x-direction
-    # flip for the defended hoop does not change a straight-line distance.
-    opponent_distance = np.hypot(
-        spatial_features[..., 0] * COURT_SIZE_X,
-        spatial_features[..., 1] * COURT_SIZE_Y,
-    )
-    ideal_spot_distance = np.hypot(
-        spatial_features[..., 2] * COURT_SIZE_X,
-        spatial_features[..., 3] * COURT_SIZE_Y,
-    )
+    T, n_defenders, n_offense = spatial_features.shape[:3]
+    new_features = np.full((T, n_defenders, n_offense, 6), np.nan)
 
-    # Compare each pair against all other defenders for the same opponent,
-    # and against all other opponents for the same defender.
-    defender_rank = 1 + np.sum(
-        opponent_distance[..., None]
-        > opponent_distance.transpose(0, 2, 1)[:, None, :, :],
-        axis=3,
-    )
-    offense_rank = 1 + np.sum(
-        opponent_distance[..., None] > opponent_distance[:, :, None, :],
-        axis=3,
-    )
-    valid_distance = np.isfinite(opponent_distance)
-    defender_rank = np.where(valid_distance, defender_rank, np.nan)
-    offense_rank = np.where(valid_distance, offense_rank, np.nan)
+    for t in range(T):
+        # Convert the normalized x and y distances back to feet.
+        x_distance = spatial_features[t, :, :, 0] * COURT_SIZE_X
+        y_distance = spatial_features[t, :, :, 1] * COURT_SIZE_Y
+        distances = np.hypot(x_distance, y_distance)
 
-    # A positive crowding flag is known once two defenders are close enough.
-    # If coordinates are missing, a negative flag requires all five distances.
-    all_defenders_known = valid_distance.all(axis=1)
-    crowding_features = []
-    for radius in (5.0, 1.0):
-        nearby_count = np.sum(valid_distance & (opponent_distance <= radius), axis=1)
-        flag = np.where(
-            nearby_count >= 2, 1.0, np.where(all_defenders_known, 0.0, np.nan)
-        )
-        crowding_features.append(
-            np.broadcast_to(flag[:, None, :], opponent_distance.shape)
-        )
+        for o in range(n_offense):
+            defender_distances = distances[:, o]
+            all_defenders_known = np.isfinite(defender_distances).all()
+            within_five_feet = np.sum(defender_distances <= 5)
+            within_one_foot = np.sum(defender_distances <= 1)
 
-    additional_features = np.stack(
-        (
-            opponent_distance,
-            ideal_spot_distance,
-            defender_rank,
-            offense_rank,
-            crowding_features[0],
-            crowding_features[1],
-        ),
-        axis=3,
-    )
-    return np.concatenate(
-        (spatial_features, temporal_features, additional_features), axis=3
-    )
+            # Leave a flag as NaN if a missing position could change the answer.
+            if within_five_feet >= 2:
+                new_features[t, :, o, 4] = 1
+            elif all_defenders_known:
+                new_features[t, :, o, 4] = 0
+
+            if within_one_foot >= 2:
+                new_features[t, :, o, 5] = 1
+            elif all_defenders_known:
+                new_features[t, :, o, 5] = 0
+
+            for d in range(n_defenders):
+                distance = distances[d, o]
+                new_features[t, d, o, 0] = distance
+
+                ideal_x = spatial_features[t, d, o, 2] * COURT_SIZE_X
+                ideal_y = spatial_features[t, d, o, 3] * COURT_SIZE_Y
+                new_features[t, d, o, 1] = np.hypot(ideal_x, ideal_y)
+
+                if np.isfinite(distance):
+                    # Players at the same distance receive the same rank.
+                    new_features[t, d, o, 2] = 1 + np.sum(defender_distances < distance)
+                    new_features[t, d, o, 3] = 1 + np.sum(distances[d, :] < distance)
+
+    return np.concatenate((spatial_features, temporal_features, new_features), axis=3)
 
 
 def create_spatial_features(possession):
