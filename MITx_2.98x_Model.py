@@ -582,7 +582,9 @@ def create_features(possession):
     spatial_features = create_spatial_features(possession)
     temporal_features = create_temporal_features(possession)
 
-    T, n_defenders, n_offense = spatial_features.shape[:3]
+    T = spatial_features.shape[0]
+    n_defenders = spatial_features.shape[1]
+    n_offense = spatial_features.shape[2]
     new_features = np.full((T, n_defenders, n_offense, 6), np.nan)
 
     for t in range(T):
