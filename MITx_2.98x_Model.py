@@ -54,6 +54,64 @@ def create_mlp_pipeline():
     )
 
 
+def remove_conflicting_labels(event_data):
+    """Mark every copy of a frame with a conflicting role or assignment."""
+    player_rows = []
+
+    for event, df in event_data.items():
+        if "game_id" not in df or df["game_id"].isna().any():
+            raise ValueError(f"Event {event} needs a game ID to check overlapping labels.")
+        players = df[df["player_id"] != -1].copy()
+        players["event_file"] = event
+        players["is_defender"] = players["is_defender"].astype(str).str.lower().isin(["true", "1", "yes"])
+        players["guards_player_id"] = pd.to_numeric(players["guards_player_id"], errors="coerce").fillna(-1).astype(int)
+
+        # Ignore incomplete frames when comparing roles. A frame with an extra
+        # defender can still show a conflict with another event's labels.
+        frame = players.groupby(["game_id", "quarter", "game_clock"])
+        complete = (frame["player_id"].transform("size").eq(10)
+                    & frame["player_id"].transform("nunique").eq(10)
+                    & frame["is_defender"].transform("sum").ge(5))
+        player_rows.append(players.loc[complete])
+
+    players = pd.concat(player_rows, ignore_index=True)
+    if players.empty:
+        return event_data
+
+    # Match all player positions, since the game clock can stop between frames.
+    frame_key = ["game_id", "quarter", "game_clock"]
+    file_frame_key = ["event_file"] + frame_key
+    players["position"] = (players["player_id"].astype(str) + "," + players["x_loc"].astype(str)
+                           + "," + players["y_loc"].astype(str))
+    frame_positions = players.sort_values("player_id").groupby(file_frame_key)["position"].agg("|".join)
+    frame_positions = frame_positions.rename("frame_positions").reset_index()
+    players = players.merge(frame_positions, on=file_frame_key)
+
+    tracked_frame_key = frame_key + ["frame_positions"]
+    player_key = tracked_frame_key + ["player_id"]
+    role_counts = players.groupby(player_key)["is_defender"].nunique()
+    role_conflicts = role_counts[role_counts > 1].reset_index()[tracked_frame_key]
+
+    assigned = players[players["is_defender"] & (players["guards_player_id"] > 0)]
+    assignment_counts = assigned.groupby(player_key)["guards_player_id"].nunique()
+    assignment_conflicts = assignment_counts[assignment_counts > 1].reset_index()[tracked_frame_key]
+
+    # Exclude every copy of a disputed frame, even if that copy has no assignment.
+    conflicts = pd.concat([role_conflicts, assignment_conflicts]).drop_duplicates()
+    bad_frames = frame_positions.merge(conflicts, on=tracked_frame_key)
+    cleaned_data = {}
+    for event, df in event_data.items():
+        bad_event_frames = bad_frames.loc[bad_frames["event_file"] == event, frame_key]
+        df = df.copy()
+        df["conflicting_labels"] = pd.MultiIndex.from_frame(df[frame_key]).isin(
+            pd.MultiIndex.from_frame(bad_event_frames)
+        )
+        cleaned_data[event] = df
+
+    print(f"Excluded {len(bad_frames)} event frames with conflicting labels")
+    return cleaned_data
+
+
 def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
     """
     Split an event into possessions and create one input-data dictionary
@@ -146,28 +204,29 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
         # classification changes.
         return not previous_common.equals(current_common)
 
-    # Split frames into possession segments.
+    # Split possessions at role changes and at frames with conflicting labels.
     possession_segments = []
-    current_segment = [frames[0]]
+    current_segment = []
 
-    for i in range(1, len(frames)):
+    for current_frame in frames:
+        if "conflicting_labels" in current_frame and current_frame["conflicting_labels"].iloc[0]:
+            if current_segment:
+                possession_segments.append(current_segment)
+                current_segment = []
+            continue
 
-        previous_frame = frames[i - 1]
-        current_frame = frames[i]
+        if current_segment:
+            previous_frame = current_segment[-1]
+            quarter_changed = previous_frame["quarter"].iloc[0] != current_frame["quarter"].iloc[0]
+            possession_changed = detect_possession_change(previous_frame, current_frame)
+            if quarter_changed or possession_changed:
+                possession_segments.append(current_segment)
+                current_segment = []
 
-        quarter_changed = (previous_frame["quarter"].iloc[0]!= current_frame["quarter"].iloc[0])
+        current_segment.append(current_frame)
 
-        possession_changed = detect_possession_change(previous_frame, current_frame)
-
-        if quarter_changed or possession_changed:
-
-            possession_segments.append(current_segment)
-            current_segment = [current_frame]
-
-        else:
-            current_segment.append(current_frame)
-
-    possession_segments.append(current_segment)
+    if current_segment:
+        possession_segments.append(current_segment)
 
     # ------------------------------------------------------------
     # 4. Create input data and ground truth for each possession
@@ -829,8 +888,10 @@ def evaluate_possession(prediction, ground_truth):
     if prediction.shape != ground_truth.shape:
         raise ValueError(f"Shape of prediction data {prediction.shape} is not equal to shape of ground truth data {ground_truth.shape}.")
 
-    accuracy = np.mean(prediction == ground_truth)
-    return accuracy
+    known = ground_truth != -1
+    if not np.any(known):
+        return np.nan
+    return np.mean(prediction[known] == ground_truth[known])
 
 
 def trim_possession_to_fully_assigned(possession, ground_truth):
@@ -905,6 +966,8 @@ if __name__ == "__main__":
     if not event_data:
         raise FileNotFoundError(f"No labeled event files found matching: {search_pattern}")
 
+    event_data = remove_conflicting_labels(event_data)
+
     possession_data = []
     ground_truth_data = []
 
@@ -912,6 +975,9 @@ if __name__ == "__main__":
     accuracy_scores_closest_offensive_player = []
 
     for event, df in event_data.items():
+
+        if df.empty:
+            continue
 
         possessions, ground_truths = create_possession_input_and_label_data(
             df, event=event, gap_threshold=0.12
@@ -974,10 +1040,13 @@ if __name__ == "__main__":
 
             features = features.copy()
             features[~np.isfinite(features)] = np.nan
-            features = features.reshape(T, 25, num_features)
+            features = features.reshape(T, 5, 5, num_features)
 
-            labels = np.zeros((T, 25), dtype=int)
+            labels = np.zeros((T, 5, 5), dtype=int)
             offensive_ids = possession["offensive_ids"]
+            known = np.isin(ground_truth, offensive_ids)
+            if not np.any(known):
+                continue
 
             for t in range(T):
                 for d in range(5):
@@ -987,13 +1056,15 @@ if __name__ == "__main__":
 
                     offensive_player_indices = np.where(offensive_ids == guarded_player_id)[0]
                     if len(offensive_player_indices) == 1:
-                        matchup_index = d * 5 + offensive_player_indices[0]
-                        labels[t, matchup_index] = 1
+                        labels[t, d, offensive_player_indices[0]] = 1
                     elif len(offensive_player_indices) > 1:
                         raise ValueError(f"Duplicate offensive player ID {guarded_player_id} in possession {i}")
 
-            input_data.append(features)
-            output_data.append(labels)
+            input_data.append(features[known])
+            output_data.append(labels[known])
+
+        if not input_data:
+            raise ValueError("No known defender assignments are available for training.")
 
         X = np.concatenate(input_data, axis=0)
         Y = np.concatenate(output_data, axis=0)
@@ -1066,30 +1137,35 @@ if __name__ == "__main__":
         for i in test_indices:
             possession = possession_data[i]
             ground_truth = ground_truth_data[i]
+            offensive_ids = possession["offensive_ids"]
+            known = np.isin(ground_truth, offensive_ids)
+            if not np.any(known):
+                continue
+            known_pairs = np.broadcast_to(known[:, :, None], (len(ground_truth), 5, 5))
 
             # Evaluation always assigns exactly one offensive player to each defender:
             # choose the highest-probability matchup, regardless of the threshold.
             predictions = predict_ml_model(possession, model, threshold=threshold, force_assignment=True)
-            correct_predictions_ml += np.sum(predictions == ground_truth)
-            total_predictions_ml += ground_truth.size
+            correct_predictions_ml += np.sum(predictions[known] == ground_truth[known])
+            total_predictions_ml += np.sum(known)
 
-            fold_correct_ml += np.sum(predictions == ground_truth)
-            fold_total_ml += ground_truth.size
+            fold_correct_ml += np.sum(predictions[known] == ground_truth[known])
+            fold_total_ml += np.sum(known)
 
             prediction_ideal = predict_baseline_ideal_defender_location(possession)
             prediction_closest = predict_baseline_closest_offensive_player(possession)
 
-            correct_predictions_ideal += np.sum(prediction_ideal == ground_truth)
-            total_predictions_ideal += ground_truth.size
+            correct_predictions_ideal += np.sum(prediction_ideal[known] == ground_truth[known])
+            total_predictions_ideal += np.sum(known)
 
-            correct_predictions_closest += np.sum(prediction_closest == ground_truth)
-            total_predictions_closest += ground_truth.size
+            correct_predictions_closest += np.sum(prediction_closest[known] == ground_truth[known])
+            total_predictions_closest += np.sum(known)
 
-            fold_correct_ideal += np.sum(prediction_ideal == ground_truth)
-            fold_total_ideal += ground_truth.size
+            fold_correct_ideal += np.sum(prediction_ideal[known] == ground_truth[known])
+            fold_total_ideal += np.sum(known)
 
-            fold_correct_closest += np.sum(prediction_closest == ground_truth)
-            fold_total_closest += ground_truth.size
+            fold_correct_closest += np.sum(prediction_closest[known] == ground_truth[known])
+            fold_total_closest += np.sum(known)
 
             T = ground_truth.shape[0]
             offensive_ids = possession["offensive_ids"]
@@ -1108,8 +1184,8 @@ if __name__ == "__main__":
                     if predicted_player_id in offensive_id_to_index:
                         y_pred_binary[t, d, offensive_id_to_index[predicted_player_id]] = 1
 
-            fold_y_true.append(y_true_binary.reshape(-1))
-            fold_y_pred.append(y_pred_binary.reshape(-1))
+            fold_y_true.append(y_true_binary[known_pairs])
+            fold_y_pred.append(y_pred_binary[known_pairs])
 
             # Continuous probabilities from this fold's held-out model for ROC/AUC.
             features = create_features(possession)
@@ -1118,7 +1194,7 @@ if __name__ == "__main__":
             matchup_probabilities = model.predict_proba(
                 frame_features.reshape(-1, frame_features.shape[-1])
             )[:, 1]
-            fold_y_score.append(matchup_probabilities)
+            fold_y_score.append(matchup_probabilities.reshape(T, 5, 5)[known_pairs])
 
             for threshold_value in thresholds:
                 threshold_predictions = predict_ml_model(
@@ -1132,8 +1208,12 @@ if __name__ == "__main__":
                         if predicted_player_id in offensive_id_to_index:
                             y_threshold_pred[t, d, offensive_id_to_index[predicted_player_id]] = 1
 
-                fold_threshold_data[threshold_value]["y_true"].append(y_true_binary.reshape(-1))
-                fold_threshold_data[threshold_value]["y_pred"].append(y_threshold_pred.reshape(-1))
+                fold_threshold_data[threshold_value]["y_true"].append(y_true_binary[known_pairs])
+                fold_threshold_data[threshold_value]["y_pred"].append(y_threshold_pred[known_pairs])
+
+        if not fold_y_true:
+            print("No known defender assignments in this test fold")
+            continue
 
         fold_y_true = np.concatenate(fold_y_true)
         fold_y_pred = np.concatenate(fold_y_pred)
@@ -1161,6 +1241,9 @@ if __name__ == "__main__":
     # ---------------------------------------------------------
     # 5. Overall cross-validation results
     # ---------------------------------------------------------
+
+    if not all_y_true_binary:
+        raise ValueError("No known defender assignments are available for scoring.")
 
     Y_true_assignments = np.concatenate(all_y_true_binary)
     Y_pred_assignments = np.concatenate(all_y_pred_binary)
@@ -1275,7 +1358,7 @@ if __name__ == "__main__":
         # Assign every pairwise sample to its source possession so frames from
         # the same possession cannot appear in both sides of an inner-CV split.
         groups_all = np.concatenate([
-            np.full(possession_data[i]["defense_xy"].shape[0] * 25, i, dtype=int)
+            np.full(np.sum(np.isin(ground_truth_data[i], possession_data[i]["offensive_ids"])) * 5, i, dtype=int)
             for i in all_indices
         ])
 
