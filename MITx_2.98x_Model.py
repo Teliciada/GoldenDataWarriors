@@ -26,8 +26,8 @@ from functools import lru_cache
 # SETTINGS
 # =============================================================
 
-hyperparameter_optimization = True
 skip_unknown_match_ups = True
+hyperparameter_optimization = False
 trim_possessions_to_fully_assigned = False
 
 input_pattern = "event_{}_labeled.csv"
@@ -43,10 +43,10 @@ COURT_SIZE_Y = 50
 
 # Shared MLP settings for every cross-validation fold and final model.
 MLP_PARAMETERS = {
-    "hidden_layer_sizes": (8, 2),
+    "hidden_layer_sizes": (12, 4),
     "activation": "relu",
     "solver": "adam",
-    "alpha": 0.012,
+    "alpha": 0.015,
     "learning_rate_init": 0.0005,
     "max_iter": 1000,
     "early_stopping": True,
@@ -1194,8 +1194,8 @@ if __name__ == "__main__":
 
         # Candidate hyperparameters.
         parameter_grid = {
-            "hidden_layer_sizes": [(6, 2), (8, 2), (9, 3), (12, 3), (12, 4), (14, 5)],
-            "alpha": [0.001, 0.005, 0.01, 0.05],
+            "hidden_layer_sizes": [(6, 2), (8, 2), (9, 3), (10, 3), (12, 4)],
+            "alpha": [0.005, 0.01, 0.015],
             "learning_rate_init": [0.0005, 0.001]
         }
 
