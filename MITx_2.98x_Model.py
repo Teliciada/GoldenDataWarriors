@@ -55,7 +55,7 @@ def create_mlp_pipeline():
 
 
 def remove_conflicting_labels(event_data):
-    """Exclude overlapping frames and assignments with conflicting labels."""
+    """Mark every copy of a frame with a conflicting role or assignment."""
     player_rows = []
 
     for event, df in event_data.items():
@@ -79,45 +79,36 @@ def remove_conflicting_labels(event_data):
         return event_data
 
     # Match all player positions, since the game clock can stop between frames.
-    frame_key = ["event_file", "game_id", "quarter", "game_clock"]
+    frame_key = ["game_id", "quarter", "game_clock"]
+    file_frame_key = ["event_file"] + frame_key
     players["position"] = (players["player_id"].astype(str) + "," + players["x_loc"].astype(str)
                            + "," + players["y_loc"].astype(str))
-    frame_positions = players.sort_values("player_id").groupby(frame_key)["position"].agg("|".join)
-    players = players.merge(frame_positions.rename("frame_positions"), on=frame_key)
-    player_key = ["game_id", "quarter", "game_clock", "frame_positions", "player_id"]
-    grouped = players.groupby(player_key)
-    role_counts = grouped["is_defender"].nunique()
-    event_counts = grouped["event_file"].nunique()
-    role_conflicts = role_counts[(role_counts > 1) & (event_counts > 1)].index
-    conflict_roles = players.set_index(player_key).loc[lambda df: df.index.isin(role_conflicts)].reset_index()
-    role_frame_keys = ["event_file", "game_id", "quarter", "game_clock"]
-    role_frames = pd.MultiIndex.from_frame(conflict_roles[role_frame_keys].drop_duplicates())
+    frame_positions = players.sort_values("player_id").groupby(file_frame_key)["position"].agg("|".join)
+    frame_positions = frame_positions.rename("frame_positions").reset_index()
+    players = players.merge(frame_positions, on=file_frame_key)
+
+    tracked_frame_key = frame_key + ["frame_positions"]
+    player_key = tracked_frame_key + ["player_id"]
+    role_counts = players.groupby(player_key)["is_defender"].nunique()
+    role_conflicts = role_counts[role_counts > 1].reset_index()[tracked_frame_key]
 
     assigned = players[players["is_defender"] & (players["guards_player_id"] > 0)]
-    grouped = assigned.groupby(player_key)
-    label_counts = grouped["guards_player_id"].nunique()
-    event_counts = grouped["event_file"].nunique()
-    label_conflicts = label_counts[(label_counts > 1) & (event_counts > 1)].index
-    conflict_labels = assigned.set_index(player_key).loc[lambda df: df.index.isin(label_conflicts)].reset_index()
-    label_keys = role_frame_keys + ["player_id"]
-    conflicting_assignments = pd.MultiIndex.from_frame(conflict_labels[label_keys].drop_duplicates())
+    assignment_counts = assigned.groupby(player_key)["guards_player_id"].nunique()
+    assignment_conflicts = assignment_counts[assignment_counts > 1].reset_index()[tracked_frame_key]
 
+    # Exclude every copy of a disputed frame, even if that copy has no assignment.
+    conflicts = pd.concat([role_conflicts, assignment_conflicts]).drop_duplicates()
+    bad_frames = frame_positions.merge(conflicts, on=tracked_frame_key)
     cleaned_data = {}
-    removed_frames = 0
-    removed_assignments = 0
     for event, df in event_data.items():
+        bad_event_frames = bad_frames.loc[bad_frames["event_file"] == event, frame_key]
         df = df.copy()
-        df["event_file"] = event
-        bad_frames = pd.MultiIndex.from_frame(df[role_frame_keys]).isin(role_frames)
-        bad_assignments = pd.MultiIndex.from_frame(df[label_keys]).isin(conflicting_assignments)
-        removed_frames += df.loc[bad_frames, role_frame_keys].drop_duplicates().shape[0]
-        removed_assignments += int(np.sum(bad_assignments & ~bad_frames))
-        df.loc[bad_assignments, "guards_player_id"] = -1
-        df["conflicting_defender_roles"] = bad_frames
-        cleaned_data[event] = df.drop(columns="event_file")
+        df["conflicting_labels"] = pd.MultiIndex.from_frame(df[frame_key]).isin(
+            pd.MultiIndex.from_frame(bad_event_frames)
+        )
+        cleaned_data[event] = df
 
-    print(f"Excluded {removed_frames} event frames with conflicting defender roles")
-    print(f"Excluded {removed_assignments} conflicting defender assignments")
+    print(f"Excluded {len(bad_frames)} event frames with conflicting labels")
     return cleaned_data
 
 
@@ -213,12 +204,12 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
         # classification changes.
         return not previous_common.equals(current_common)
 
-    # Split possessions at role changes and at frames with conflicting roles.
+    # Split possessions at role changes and at frames with conflicting labels.
     possession_segments = []
     current_segment = []
 
     for current_frame in frames:
-        if "conflicting_defender_roles" in current_frame and current_frame["conflicting_defender_roles"].iloc[0]:
+        if "conflicting_labels" in current_frame and current_frame["conflicting_labels"].iloc[0]:
             if current_segment:
                 possession_segments.append(current_segment)
                 current_segment = []
