@@ -10,6 +10,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.signal import savgol_filter
 
 from sklearn.neural_network import MLPClassifier
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     precision_score, recall_score, f1_score,
     confusion_matrix, classification_report, roc_curve, roc_auc_score
@@ -33,6 +34,7 @@ trim_possessions_to_fully_assigned = False
 input_pattern = "event_{}_labeled.csv"
 
 MODEL_PATH = os.path.join("models", "defensive_assignment_mlp.joblib")
+RF_MODEL_PATH = os.path.join("models", "defensive_assignment_random_forest.joblib")
 
 LEFT_HOOP = (5.25, 25.0)
 RIGHT_HOOP = (88.75, 25.0)
@@ -55,6 +57,15 @@ MLP_PARAMETERS = {
     "random_state": 17,
 }
 
+# Shared Random Forest settings for every cross-validation fold and final model.
+RF_PARAMETERS = {
+    "n_estimators": 300,
+    "max_features": "sqrt",
+    "min_samples_leaf": 2,
+    "class_weight": "balanced_subsample",
+    "n_jobs": -1,
+    "random_state": 17,
+}
 
 # =============================================================
 # MODEL PIPELINE
@@ -69,6 +80,17 @@ def create_mlp_pipeline(mlp_parameters=None):
         SimpleImputer(strategy="median", keep_empty_features=True),
         StandardScaler(),
         MLPClassifier(**mlp_parameters)
+    )
+
+
+def create_random_forest_pipeline(rf_parameters=None):
+    """Create the preprocessing and Random Forest pipeline."""
+    if rf_parameters is None:
+        rf_parameters = RF_PARAMETERS
+
+    return make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        RandomForestClassifier(**rf_parameters)
     )
 
 
@@ -384,14 +406,30 @@ def load_trained_model():
         )
 
     print(f"Loading trained MLP model from: {MODEL_PATH}")
-
     return joblib.load(MODEL_PATH)
 
 
-def predict(possession):
-    """Load the saved model and predict assignments for a possession."""
-    model = load_trained_model()
+@lru_cache(maxsize=1)
+def load_trained_rf_model():
+    if not os.path.isfile(RF_MODEL_PATH):
+        raise FileNotFoundError(
+            f"No trained Random Forest model found at: {RF_MODEL_PATH}. "
+            "Please train and save a model first."
+        )
 
+    print(f"Loading trained Random Forest model from: {RF_MODEL_PATH}")
+    return joblib.load(RF_MODEL_PATH)
+
+
+def predict_mlp_model(possession):
+    """Load the saved MLP model and predict assignments for a possession."""
+    model = load_trained_model()
+    return predict_ml_model(possession, model, force_assignment=True)
+
+
+def predict_random_forest(possession):
+    """Load the saved Random Forest model and predict assignments."""
+    model = load_trained_rf_model()
     return predict_ml_model(possession, model, force_assignment=True)
 
 
@@ -432,6 +470,28 @@ def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
 
     return predictions
 
+def combine_predictions_by_voting(predictions, mlp_prediction):
+    """Use the unique top vote; fall back to MLP whenever the top vote is tied."""
+    predictions = [np.asarray(prediction) for prediction in predictions]
+    combined = np.full(mlp_prediction.shape, -1, dtype=int)
+    for index in np.ndindex(mlp_prediction.shape):
+        votes = [int(prediction[index]) for prediction in predictions if int(prediction[index]) != -1]
+        if not votes:
+            combined[index] = mlp_prediction[index]
+            continue
+        values, counts = np.unique(votes, return_counts=True)
+        winners = values[counts == counts.max()]
+        combined[index] = winners[0] if len(winners) == 1 else mlp_prediction[index]
+    return combined
+
+
+def predict(possession):
+    """Vote across the two baselines, MLP, and Random Forest."""
+    prediction_ideal = predict_baseline_ideal_defender_location(possession)
+    prediction_closest = predict_baseline_closest_offensive_player(possession)
+    prediction_mlp = predict_mlp_model(possession)
+    prediction_rf = predict_random_forest(possession)
+    return combine_predictions_by_voting([prediction_ideal, prediction_closest, prediction_mlp, prediction_rf], prediction_mlp)
 
 # =============================================================
 # FEATURE ENGINEERING
@@ -926,8 +986,17 @@ if __name__ == "__main__":
     all_y_pred_binary = []
     all_y_score_binary = []
 
+    all_y_pred_rf_binary = []
+    all_y_score_rf_binary = []
+    all_y_pred_combined_binary = []
+
     correct_predictions_ml = 0
     total_predictions_ml = 0
+
+    correct_predictions_rf = 0
+    total_predictions_rf = 0
+    correct_predictions_combined = 0
+    total_predictions_combined = 0
 
     correct_predictions_ideal = 0
     total_predictions_ideal = 0
@@ -964,7 +1033,14 @@ if __name__ == "__main__":
         model = create_mlp_pipeline()
         model.fit(X_train, Y_train)
 
+        rf_model = create_random_forest_pipeline()
+        rf_model.fit(X_train, Y_train)
+
         fold_correct_ml = 0
+        fold_correct_rf = 0
+        fold_total_rf = 0
+        fold_correct_combined = 0
+        fold_total_combined = 0
         fold_total_ml = 0
 
         fold_correct_ideal = 0
@@ -976,6 +1052,10 @@ if __name__ == "__main__":
         fold_y_true = []
         fold_y_pred = []
         fold_y_score = []
+
+        fold_y_pred_rf = []
+        fold_y_score_rf = []
+        fold_y_pred_combined = []
 
         fold_threshold_data = {
             value: {"y_true": [], "y_pred": []}
@@ -990,17 +1070,29 @@ if __name__ == "__main__":
             n_valid_defenders = int(np.sum(evaluation_mask))
 
             predictions = predict_ml_model(possession, model, threshold=threshold, force_assignment=True)
+            predictions_rf = predict_ml_model(possession, rf_model, threshold=threshold, force_assignment=True)
+            prediction_ideal = predict_baseline_ideal_defender_location(possession)
+            prediction_closest = predict_baseline_closest_offensive_player(possession)
+            predictions_combined = combine_predictions_by_voting([prediction_ideal, prediction_closest, predictions, predictions_rf], predictions)
 
             correct_ml = np.sum((predictions == ground_truth)[evaluation_mask])
+            correct_rf = np.sum((predictions_rf == ground_truth)[evaluation_mask])
+            correct_combined = np.sum((predictions_combined == ground_truth)[evaluation_mask])
 
             correct_predictions_ml += correct_ml
             total_predictions_ml += n_valid_defenders
 
+            correct_predictions_rf += correct_rf
+            total_predictions_rf += n_valid_defenders
+            correct_predictions_combined += correct_combined
+            total_predictions_combined += n_valid_defenders
+
             fold_correct_ml += correct_ml
             fold_total_ml += n_valid_defenders
-
-            prediction_ideal = predict_baseline_ideal_defender_location(possession)
-            prediction_closest = predict_baseline_closest_offensive_player(possession)
+            fold_correct_rf += correct_rf
+            fold_total_rf += n_valid_defenders
+            fold_correct_combined += correct_combined
+            fold_total_combined += n_valid_defenders
 
             correct_ideal = np.sum((prediction_ideal == ground_truth)[evaluation_mask])
             correct_closest = np.sum((prediction_closest == ground_truth)[evaluation_mask])
@@ -1039,19 +1131,34 @@ if __name__ == "__main__":
                     if predicted_player_id in offensive_id_to_index:
                         y_pred_binary[t, d, offensive_id_to_index[predicted_player_id]] = 1
 
+            y_pred_rf_binary = np.zeros((T, 5, 5), dtype=int)
+            y_pred_combined_binary = np.zeros((T, 5, 5), dtype=int)
+            for t in range(T):
+                for d in range(5):
+                    predicted_player_id = predictions_rf[t, d]
+                    if predicted_player_id in offensive_id_to_index:
+                        y_pred_rf_binary[t, d, offensive_id_to_index[predicted_player_id]] = 1
+                    combined_player_id = predictions_combined[t, d]
+                    if combined_player_id in offensive_id_to_index:
+                        y_pred_combined_binary[t, d, offensive_id_to_index[combined_player_id]] = 1
+
             # Keep only valid defenders.
             fold_y_true.append(y_true_binary[evaluation_mask].reshape(-1))
             fold_y_pred.append(y_pred_binary[evaluation_mask].reshape(-1))
+            fold_y_pred_rf.append(y_pred_rf_binary[evaluation_mask].reshape(-1))
+            fold_y_pred_combined.append(y_pred_combined_binary[evaluation_mask].reshape(-1))
 
-            # Out-of-fold probabilities for ROC/AUC.
+            # Out-of-fold probabilities for ROC/AUC for both learned models.
             features = create_features(possession)
             features[~np.isfinite(features)] = np.nan
-
             frame_features = features.reshape(T, 25, features.shape[-1])
+            flat_frame_features = frame_features.reshape(-1, frame_features.shape[-1])
 
-            matchup_probabilities = model.predict_proba(frame_features.reshape(-1, frame_features.shape[-1]))[:, 1].reshape(T, 5, 5)
+            matchup_probabilities = model.predict_proba(flat_frame_features)[:, 1].reshape(T, 5, 5)
+            matchup_probabilities_rf = rf_model.predict_proba(flat_frame_features)[:, 1].reshape(T, 5, 5)
 
             fold_y_score.append(matchup_probabilities[evaluation_mask].reshape(-1))
+            fold_y_score_rf.append(matchup_probabilities_rf[evaluation_mask].reshape(-1))
 
             for threshold_value in thresholds:
                 threshold_predictions = predict_ml_model(possession, model, threshold=threshold_value)
@@ -1071,45 +1178,49 @@ if __name__ == "__main__":
         fold_y_true = np.concatenate(fold_y_true)
         fold_y_pred = np.concatenate(fold_y_pred)
         fold_y_score = np.concatenate(fold_y_score)
+        fold_y_pred_rf = np.concatenate(fold_y_pred_rf)
+        fold_y_score_rf = np.concatenate(fold_y_score_rf)
+        fold_y_pred_combined = np.concatenate(fold_y_pred_combined)
 
         all_y_true_binary.append(fold_y_true)
         all_y_pred_binary.append(fold_y_pred)
         all_y_score_binary.append(fold_y_score)
+        all_y_pred_rf_binary.append(fold_y_pred_rf)
+        all_y_score_rf_binary.append(fold_y_score_rf)
+        all_y_pred_combined_binary.append(fold_y_pred_combined)
 
         for threshold_value in thresholds:
             threshold_results[threshold_value]["y_true"].extend(fold_threshold_data[threshold_value]["y_true"])
             threshold_results[threshold_value]["y_pred"].extend(fold_threshold_data[threshold_value]["y_pred"])
 
         print("Fold frame-weighted accuracy:")
+        print("Ideal defender location accuracy:", fold_correct_ideal / fold_total_ideal if fold_total_ideal else np.nan)
+        print("Closest offensive player accuracy:", fold_correct_closest / fold_total_closest if fold_total_closest else np.nan)
+        print("MLP model accuracy:", fold_correct_ml / fold_total_ml if fold_total_ml else np.nan)
+        print("Random Forest accuracy:", fold_correct_rf / fold_total_rf if fold_total_rf else np.nan)
+        print("Combined model accuracy:", fold_correct_combined / fold_total_combined if fold_total_combined else np.nan)
 
-        print(
-            "Ideal defender location accuracy:",
-            fold_correct_ideal / fold_total_ideal if fold_total_ideal else np.nan
-        )
-
-        print(
-            "Closest offensive player accuracy:",
-            fold_correct_closest / fold_total_closest if fold_total_closest else np.nan
-        )
-
-        print(
-            "ML model accuracy:",
-            fold_correct_ml / fold_total_ml if fold_total_ml else np.nan
-        )
-
-        print("Fold precision:", precision_score(fold_y_true, fold_y_pred, zero_division=0))
-        print("Fold recall:", recall_score(fold_y_true, fold_y_pred, zero_division=0))
-        print("Fold F1:", f1_score(fold_y_true, fold_y_pred, zero_division=0))
+        print("MLP fold precision:", precision_score(fold_y_true, fold_y_pred, zero_division=0))
+        print("MLP fold recall:", recall_score(fold_y_true, fold_y_pred, zero_division=0))
+        print("MLP fold F1:", f1_score(fold_y_true, fold_y_pred, zero_division=0))
+        print("RF fold precision:", precision_score(fold_y_true, fold_y_pred_rf, zero_division=0))
+        print("RF fold recall:", recall_score(fold_y_true, fold_y_pred_rf, zero_division=0))
+        print("RF fold F1:", f1_score(fold_y_true, fold_y_pred_rf, zero_division=0))
+        print("Combined fold precision:", precision_score(fold_y_true, fold_y_pred_combined, zero_division=0))
+        print("Combined fold recall:", recall_score(fold_y_true, fold_y_pred_combined, zero_division=0))
+        print("Combined fold F1:", f1_score(fold_y_true, fold_y_pred_combined, zero_division=0))
 
     # ---------------------------------------------------------
     # 4. Overall cross-validation results
     # ---------------------------------------------------------
 
-    if total_predictions_ml == 0:
+    if total_predictions_ml == 0 or total_predictions_rf == 0:
         raise ValueError("No valid defender matchups available for evaluation.")
 
     Y_true_assignments = np.concatenate(all_y_true_binary)
     Y_pred_assignments = np.concatenate(all_y_pred_binary)
+    Y_pred_rf_assignments = np.concatenate(all_y_pred_rf_binary)
+    Y_pred_combined_assignments = np.concatenate(all_y_pred_combined_binary)
 
     print("=" * 20 + " Overall 5-fold CV results " + "=" * 20)
 
@@ -1117,34 +1228,61 @@ if __name__ == "__main__":
 
     print("Ideal defender location baseline:", correct_predictions_ideal / total_predictions_ideal)
     print("Closest offensive player baseline:", correct_predictions_closest / total_predictions_closest)
-    print("ML model:", correct_predictions_ml / total_predictions_ml)
+    print("MLP:", correct_predictions_ml / total_predictions_ml)
+    print("Random Forest:", correct_predictions_rf / total_predictions_rf)
+    print("Combined model:", correct_predictions_combined / total_predictions_combined)
 
-    print("Pooled constrained assignment metrics:")
-
+    print("Pooled constrained assignment metrics – MLP:")
     print("Precision:", precision_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
     print("Recall:", recall_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
     print("F1 score:", f1_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
 
-    print("Confusion matrix:")
-    print(confusion_matrix(Y_true_assignments, Y_pred_assignments))
+    print("Pooled constrained assignment metrics – Random Forest:")
+    print("Precision:", precision_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
+    print("Recall:", recall_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
+    print("F1 score:", f1_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
 
-    print("Classification report:")
+    print("Pooled constrained assignment metrics – Combined model:")
+    print("Precision:", precision_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
+    print("Recall:", recall_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
+    print("F1 score:", f1_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
+
+    print("MLP confusion matrix:")
+    print(confusion_matrix(Y_true_assignments, Y_pred_assignments))
+    print("Random Forest confusion matrix:")
+    print(confusion_matrix(Y_true_assignments, Y_pred_rf_assignments))
+    print("Combined model confusion matrix:")
+    print(confusion_matrix(Y_true_assignments, Y_pred_combined_assignments))
+
+    print("MLP classification report:")
     print(classification_report(Y_true_assignments, Y_pred_assignments, zero_division=0))
+    print("Random Forest classification report:")
+    print(classification_report(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
+    print("Combined model classification report:")
+    print(classification_report(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
 
     # ---------------------------------------------------------
     # 5. ROC curve and AUC using pooled out-of-fold probabilities
     # ---------------------------------------------------------
 
     Y_score_assignments = np.concatenate(all_y_score_binary)
+    Y_score_rf_assignments = np.concatenate(all_y_score_rf_binary)
 
     if len(np.unique(Y_true_assignments)) < 2:
         raise ValueError("ROC/AUC evaluation requires both positive and negative labels.")
 
-    false_positive_rate, true_positive_rate, roc_thresholds = roc_curve(Y_true_assignments, Y_score_assignments)
-
+    false_positive_rate, true_positive_rate, roc_thresholds = roc_curve(
+        Y_true_assignments, Y_score_assignments
+    )
     auc_value = roc_auc_score(Y_true_assignments, Y_score_assignments)
 
-    print(f"Out-of-fold ROC AUC: {auc_value:.4f}")
+    rf_false_positive_rate, rf_true_positive_rate, rf_roc_thresholds = roc_curve(
+        Y_true_assignments, Y_score_rf_assignments
+    )
+    rf_auc_value = roc_auc_score(Y_true_assignments, Y_score_rf_assignments)
+
+    print(f"MLP out-of-fold ROC AUC: {auc_value:.4f}")
+    print(f"Random Forest out-of-fold ROC AUC: {rf_auc_value:.4f}")
 
     plt.figure(figsize=(7, 6))
 
@@ -1152,6 +1290,11 @@ if __name__ == "__main__":
         false_positive_rate,
         true_positive_rate,
         label=f"MLP ROC curve (AUC = {auc_value:.4f})"
+    )
+    plt.plot(
+        rf_false_positive_rate,
+        rf_true_positive_rate,
+        label=f"Random Forest ROC curve (AUC = {rf_auc_value:.4f})"
     )
 
     plt.plot([0, 1], [0, 1], linestyle="--", label="No-skill classifier")
@@ -1415,27 +1558,38 @@ if __name__ == "__main__":
             #print(f"Recall:    {result['recall']:.4f}")
             #print(f"F1 score:  {result['f1']:.4f}")
 
-    else:
-        # Train model with all data
-        X_train, Y_train = prepare_samples(possession_indices)
 
-        print("X_train shape:", X_train.shape)
-        print("Y_train shape:", Y_train.shape)
-        print("Training positives:", np.sum(Y_train == 1))
-        print("Training negatives:", np.sum(Y_train == 0))
+    # ---------------------------------------------------------
+    # 8. Train final models on all available data and save them
+    # ---------------------------------------------------------
+    # This runs after cross-validation and also when optional
+    # hyperparameter optimization is enabled.
+    X_train, Y_train = prepare_samples(possession_indices)
 
-        if len(np.unique(Y_train)) < 2:
-            raise ValueError(
-                "Data contains only one training class; "
-                "the model requires positive and negative samples."
-            )
+    print("\nTraining final models on all data")
+    print("X_train shape:", X_train.shape)
+    print("Y_train shape:", Y_train.shape)
+    print("Training positives:", np.sum(Y_train == 1))
+    print("Training negatives:", np.sum(Y_train == 0))
 
-        final_model = create_mlp_pipeline()
-        final_model.fit(X_train, Y_train)
+    if len(np.unique(Y_train)) < 2:
+        raise ValueError(
+            "Data contains only one training class; "
+            "the models require positive and negative samples."
+        )
 
-        os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+    final_model = create_mlp_pipeline()
+    final_model.fit(X_train, Y_train)
 
-        joblib.dump(final_model, MODEL_PATH, compress=3)
+    final_rf_model = create_random_forest_pipeline()
+    final_rf_model.fit(X_train, Y_train)
 
-        print(f"Final MLP model saved to: {MODEL_PATH}")
+    os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+
+    joblib.dump(final_model, MODEL_PATH, compress=3)
+    joblib.dump(final_rf_model, RF_MODEL_PATH, compress=3)
+
+    print(f"Final MLP model saved to: {MODEL_PATH}")
+    print(f"Final Random Forest model saved to: {RF_MODEL_PATH}")
+
 
