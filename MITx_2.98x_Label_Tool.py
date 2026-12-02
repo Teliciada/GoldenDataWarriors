@@ -6,126 +6,191 @@ from matplotlib import pyplot as plt
 from tkinter import messagebox
 import tkinter as tk
 import os
+from pathlib import Path
 
 # ============================================================
 # 1. Load and prepare tracking data
 # ============================================================
 
-traj = pd.read_csv("data/0021500436-tracking.csv")
-print("Data rows:", len(traj))
+read_public_data = False
+public_data_filepath = "public_data/0021500001_P1_E0002.npz"
 
-team_map = {"1610612748": ("Miami", "(H)"), "1610612740": ("New Orleans", "(A)")}
-
+# Used only in CSV mode.
+traj_filepath = "data/0021500436-tracking.csv"
 event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
 #event = 452  # Holiday 2' Jump Bank Shot (9 PTS)
 #event = 549  # Wade 16' Fadeaway Jumper (15 PTS)
-#event = 556 # MISS Wade 6' Jump Bank Shot
-#event = 108 # Davis  Cutting Dunk Shot (4 PTS)
-#event = 109 # MISS Whiteside 4' Hook Shot
-#event = 200 # SUB: Wade FOR Udrih - same tracking data as event = 201 MISS Dragic 13' Turnaround Jump Shot and event = 202 Davis REBOUND (Off:2 Def:4)
-#event = 203 # Whiteside BLOCK (1 BLK),,MISS Davis 16' Jump Shot
-#event = 207 # MISS Gordon 25' 3PT Jump Shot
-#event = 185
-#event = 487
-#event = 489
-#event = 112
-#event = 118
-#event = 164
-#event = 332
+#event = 556  # MISS Wade 6' Jump Bank Shot
+#event = 108  # Davis Cutting Dunk Shot (4 PTS)
+#event = 109  # MISS Whiteside 4' Hook Shot
+#event = 200
 
+team_map = {"1610612748": ("Miami", "(H)"), "1610612740": ("New Orleans", "(A)")}
 
-def extract_stretch_of_game(df, event):
-    df_stretch = df[df["event_id"] == event].copy()
-    df_stretch["team_name"] = df_stretch["team_id"].astype(str).map(lambda x: team_map.get(x, ("Unknown", ""))[0])
-    df_stretch["team_order"] = df_stretch["team_name"].map({"Miami": 0, "New Orleans": 1, "Unknown": 2})
-    df_stretch = df_stretch.sort_values(["team_order", "player_id", "game_clock"], ascending=[True, True, False])
-    return df_stretch
+if read_public_data:
+    public_path = Path(public_data_filepath)
+    possession_id = public_path.stem
+    output_dir = public_path.parent
+    label_file = output_dir / f"{possession_id}_labeled.csv"
+    annotation_file = output_dir / f"my_annotations_{possession_id}.csv"
+    frame_col = "time"
 
+    with np.load(public_data_filepath, allow_pickle=False) as public_data:
+        required_arrays = {
+            "defense_xy", "offense_xy", "ball_xyz", "defender_ids",
+            "offensive_ids", "time", "game_clock", "shot_clock", "block_id"
+        }
+        missing_arrays = required_arrays - set(public_data.files)
+        if missing_arrays:
+            raise ValueError(f"Public data file is missing arrays: {sorted(missing_arrays)}")
 
-def clean_up_stretch_of_game(df, bad_times, player_id):
-    df_cleaned = df.copy()
-    player_data = df_cleaned[df_cleaned["player_id"] == player_id].copy()
-    valid_data = player_data[~player_data["game_clock"].isin(bad_times)].sort_values("game_clock", ascending=False)
+        defense_xy = np.asarray(public_data["defense_xy"])
+        offense_xy = np.asarray(public_data["offense_xy"])
+        ball_xyz = np.asarray(public_data["ball_xyz"])
+        defender_ids = np.asarray(public_data["defender_ids"]).astype(int)
+        offensive_ids = np.asarray(public_data["offensive_ids"]).astype(int)
+        time_values = np.asarray(public_data["time"])
+        game_clock_values = np.asarray(public_data["game_clock"])
+        shot_clock_values = np.asarray(public_data["shot_clock"])
+        block_ids = np.asarray(public_data["block_id"])
 
-    for bad_time in bad_times:
-        bad_indices = player_data.index[player_data["game_clock"] == bad_time]
-        if len(bad_indices) == 0:
-            print(f"Warning: no row found at game clock {bad_time}")
-            continue
+    T = len(time_values)
+    if defense_xy.shape != (T, 5, 2):
+        raise ValueError(f"defense_xy must have shape (T, 5, 2); got {defense_xy.shape}")
+    if offense_xy.shape != (T, 5, 2):
+        raise ValueError(f"offense_xy must have shape (T, 5, 2); got {offense_xy.shape}")
+    if ball_xyz.shape != (T, 3):
+        raise ValueError(f"ball_xyz must have shape (T, 3); got {ball_xyz.shape}")
+    if defender_ids.shape != (5,) or offensive_ids.shape != (5,):
+        raise ValueError("defender_ids and offensive_ids must each have shape (5,)")
+    for name, values in [("game_clock", game_clock_values), ("shot_clock", shot_clock_values), ("block_id", block_ids)]:
+        if values.shape != (T,):
+            raise ValueError(f"{name} must have shape (T,); got {values.shape}")
+    if time_values.shape != (T,):
+        raise ValueError(f"time must have shape (T,); got {time_values.shape}")
+    if len(set(defender_ids.tolist())) != 5 or len(set(offensive_ids.tolist())) != 5:
+        raise ValueError("Player IDs must be unique within defender_ids and offensive_ids.")
+    if set(defender_ids.tolist()) & set(offensive_ids.tolist()):
+        raise ValueError("A player ID cannot be both a defender and an offensive player.")
 
-        idx = bad_indices[0]
-        before = valid_data[valid_data["game_clock"] > bad_time]
-        after = valid_data[valid_data["game_clock"] < bad_time]
+    rows = []
+    for frame_idx in range(T):
+        for col, pid in enumerate(defender_ids):
+            rows.append({
+                "time": time_values[frame_idx], "game_clock": game_clock_values[frame_idx],
+                "shot_clock": shot_clock_values[frame_idx], "block_id": block_ids[frame_idx],
+                "player_id": int(pid), "team_id": np.nan,
+                "x_loc": defense_xy[frame_idx, col, 0], "y_loc": defense_xy[frame_idx, col, 1],
+                "is_defender": True
+            })
+        for col, pid in enumerate(offensive_ids):
+            rows.append({
+                "time": time_values[frame_idx], "game_clock": game_clock_values[frame_idx],
+                "shot_clock": shot_clock_values[frame_idx], "block_id": block_ids[frame_idx],
+                "player_id": int(pid), "team_id": np.nan,
+                "x_loc": offense_xy[frame_idx, col, 0], "y_loc": offense_xy[frame_idx, col, 1],
+                "is_defender": False
+            })
+        rows.append({
+            "time": time_values[frame_idx], "game_clock": game_clock_values[frame_idx],
+            "shot_clock": shot_clock_values[frame_idx], "block_id": block_ids[frame_idx],
+            "player_id": -1, "team_id": np.nan,
+            "x_loc": ball_xyz[frame_idx, 0], "y_loc": ball_xyz[frame_idx, 1],
+            "is_defender": False
+        })
 
-        if before.empty or after.empty:
-            print(f"Warning: cannot interpolate at {bad_time}; neighboring valid observation missing.")
-            continue
+    traj = pd.DataFrame(rows)
+    traj["guards_player_id"] = -1
+    print(f"Loaded public tracking data: {public_data_filepath}")
+    print("Data frames:", T)
 
-        before = before.iloc[0]
-        after = after.iloc[0]
-        denominator = before["game_clock"] - after["game_clock"]
+    df_stretch = traj.copy()
+    team_ids = []
+    team_colors = {}
+else:
+    possession_id = str(event)
+    output_dir = Path("data")
+    label_file = output_dir / f"event_{event}_labeled.csv"
+    annotation_file = output_dir / f"my_annotations_{possession_id}.csv"
+    frame_col = "game_clock"
+    traj = pd.read_csv(traj_filepath)
+    print("Data rows:", len(traj))
 
-        if denominator == 0:
-            continue
+    def extract_stretch_of_game(df, selected_event):
+        df_event = df[df["event_id"] == selected_event].copy()
+        df_event["team_name"] = df_event["team_id"].astype(str).map(lambda x: team_map.get(x, ("Unknown", ""))[0])
+        df_event["team_order"] = df_event["team_name"].map({"Miami": 0, "New Orleans": 1, "Unknown": 2})
+        return df_event.sort_values(["team_order", "player_id", "game_clock"], ascending=[True, True, False])
 
-        weight = (before["game_clock"] - bad_time) / denominator
+    def clean_up_stretch_of_game(df, bad_times, player_id):
+        df_cleaned = df.copy()
+        player_data = df_cleaned[df_cleaned["player_id"] == player_id].copy()
+        valid_data = player_data[~player_data["game_clock"].isin(bad_times)].sort_values("game_clock", ascending=False)
+        for bad_time in bad_times:
+            bad_indices = player_data.index[player_data["game_clock"] == bad_time]
+            if len(bad_indices) == 0:
+                print(f"Warning: no row found at game clock {bad_time}")
+                continue
+            idx = bad_indices[0]
+            before = valid_data[valid_data["game_clock"] > bad_time]
+            after = valid_data[valid_data["game_clock"] < bad_time]
+            if before.empty or after.empty:
+                print(f"Warning: cannot interpolate at {bad_time}; neighboring valid observation missing.")
+                continue
+            before, after = before.iloc[0], after.iloc[0]
+            denominator = before["game_clock"] - after["game_clock"]
+            if denominator == 0:
+                continue
+            weight = (before["game_clock"] - bad_time) / denominator
+            for col in ["x_loc", "y_loc"]:
+                df_cleaned.loc[idx, col] = before[col] + weight * (after[col] - before[col])
+        return df_cleaned
 
-        for col in ["x_loc", "y_loc"]:
-            df_cleaned.loc[idx, col] = before[col] + weight * (after[col] - before[col])
+    df_stretch = extract_stretch_of_game(traj, event)
+    if df_stretch.empty:
+        raise ValueError(f"No tracking data found for event {event}.")
+    if event == 543:
+        df_stretch = clean_up_stretch_of_game(df_stretch, [155.83, 155.79], -1)
+    team_ids = sorted(df_stretch.loc[df_stretch["player_id"] != -1, "team_id"].dropna().unique(), key=str)
+    team_colors = {team_ids[0]: "tab:blue", team_ids[1]: "tab:orange"} if len(team_ids) == 2 else {}
 
-    return df_cleaned
-
-
-df_stretch = extract_stretch_of_game(traj, event)
-
-if df_stretch.empty:
-    raise ValueError(f"No tracking data found for event {event}.")
-
-if event == 543:
-    df_stretch = clean_up_stretch_of_game(df_stretch, [155.83, 155.79], -1)
-
-print("Data rows of event:", len(df_stretch))
+print("Data rows of possession:", len(df_stretch))
 print("Game clock max:", df_stretch["game_clock"].max())
 print("Game clock min:", df_stretch["game_clock"].min())
-
 
 # ============================================================
 # 2. Validate tracking data
 # ============================================================
 
-required_cols = {"game_clock", "player_id", "team_id", "x_loc", "y_loc"}
+required_cols = {frame_col, "game_clock", "player_id", "x_loc", "y_loc"}
+if not read_public_data:
+    required_cols.add("team_id")
 missing_cols = required_cols - set(df_stretch.columns)
-
 if missing_cols:
     raise ValueError(f"Missing required columns: {sorted(missing_cols)}")
-
-if df_stretch["game_clock"].isna().any():
-    raise ValueError("Some rows have missing game-clock values.")
-
+if df_stretch[frame_col].isna().any():
+    raise ValueError(f"Some rows have missing {frame_col} values.")
 if df_stretch[["x_loc", "y_loc"]].isna().any().any():
     raise ValueError("Some tracking positions are missing.")
 
 ball_mask = df_stretch["player_id"] == -1
+frame_checks = df_stretch.groupby(frame_col).agg(
+    rows=("player_id", "size"),
+    balls=("player_id", lambda s: (s == -1).sum()),
+    players=("player_id", lambda s: s[s != -1].nunique()),
+    unique_ids=("player_id", "nunique")
+)
+invalid = frame_checks[(frame_checks["players"] != 10) | (frame_checks["unique_ids"] - frame_checks["balls"] != 10) | (frame_checks["balls"] != 1)]
+if not invalid.empty:
+    raise ValueError(f"Some frames do not contain exactly 10 distinct players and one ball.\nInvalid frames:\n{invalid}")
 
-frame_checks = df_stretch.groupby("game_clock").agg(rows=("player_id", "size"), balls=("player_id", lambda s: (s == -1).sum()), players=("player_id", lambda s: s[s != -1].nunique()), unique_ids=("player_id", "nunique"))
-
-invalid = frame_checks[
-    (frame_checks["players"] != 10) |
-    (frame_checks["unique_ids"] - frame_checks["balls"] != 10)
-]
-
-if not invalid.empty:raise ValueError(f"Some frames do not contain exactly 10 distinct players.\n" f"Invalid frames:\n{invalid}")
-
-team_ids = sorted(df_stretch.loc[~ball_mask, "team_id"].dropna().unique(), key=str)
-
-if len(team_ids) != 2:
-    raise ValueError(f"Expected exactly 2 teams, found {team_ids}")
-
-team_counts = df_stretch.loc[~ball_mask].groupby("player_id")["team_id"].nunique(dropna=False)
-
-if (team_counts > 1).any():
-    raise ValueError(f"Players with inconsistent team IDs: {team_counts[team_counts > 1].index.tolist()}")
-
+if not read_public_data:
+    team_ids = sorted(df_stretch.loc[~ball_mask, "team_id"].dropna().unique(), key=str)
+    if len(team_ids) != 2:
+        raise ValueError(f"Expected exactly 2 teams, found {team_ids}")
+    team_counts = df_stretch.loc[~ball_mask].groupby("player_id")["team_id"].nunique(dropna=False)
+    if (team_counts > 1).any():
+        raise ValueError(f"Players with inconsistent team IDs: {team_counts[team_counts > 1].index.tolist()}")
 
 # ============================================================
 # 3. Calculate smoothed motion metrics
@@ -136,7 +201,7 @@ polyorder = 2
 dt = 0.04
 mode = "interp"
 
-df_stretch_smoothed_motion = df_stretch.copy().sort_values(["player_id", "game_clock"], ascending=[True, False])
+df_stretch_smoothed_motion = df_stretch.copy().sort_values(["player_id", frame_col], ascending=[True, read_public_data])
 
 for player_id, indices in df_stretch_smoothed_motion.groupby("player_id").groups.items():
     player_data = df_stretch_smoothed_motion.loc[indices]
@@ -166,53 +231,82 @@ print(player_metrics.round(3))
 
 
 # ============================================================
-# 4. Initialize frame-specific labels and load saved labels
+# 4. Initialize frame-specific labels (load saved labels only in CSV mode)
 # ============================================================
-label_file = f"data/event_{event}_labeled.csv"
+
 label_cols = ["is_defender", "guards_player_id"]
-key_cols = ["game_clock", "player_id"]
+key_cols = [frame_col, "player_id"]
+df_stretch_labeled = df_stretch_smoothed_motion.copy()
 
-# Start from the tracking data without any old label columns
-df_stretch_labeled = df_stretch_smoothed_motion.drop(columns=label_cols, errors="ignore").copy()
 
-# Load existing labels if a previously saved file exists
-if os.path.exists(label_file):
-    saved_labels = pd.read_csv(label_file)
+if read_public_data:
+    # Public-data mode always starts from the NPZ source alone.
+    # Neither the frame-level *_labeled.csv nor my_annotations_*.csv is read.
+    # Player roles are fixed by the defender_ids/offensive_ids arrays, and all
+    # guard assignments start unassigned for a fresh annotation session.
+    defender_id_set = {int(pid) for pid in defender_ids}
+    offensive_id_set = {int(pid) for pid in offensive_ids}
+    df_stretch_labeled["is_defender"] = df_stretch_labeled["player_id"].isin(defender_id_set)
+    df_stretch_labeled["guards_player_id"] = -1
+    print("Public-data mode: initialized fresh labels from NPZ data; no CSV files were loaded.")
 
-    required_label_cols = key_cols + label_cols
-    missing = set(required_label_cols) - set(saved_labels.columns)
-
-    if missing:
-        raise ValueError(f"Saved label file is missing columns: {sorted(missing)}")
-
-    saved_labels = saved_labels[required_label_cols].drop_duplicates(subset=key_cols, keep="last").copy()
-    saved_labels["is_defender"] = saved_labels["is_defender"].astype(str).str.lower().isin(["true", "1", "yes"])
-    saved_labels["guards_player_id"] = pd.to_numeric(saved_labels["guards_player_id"], errors="coerce").fillna(-1).astype(int)
-
-    df_stretch_labeled = df_stretch_labeled.merge(saved_labels, on=key_cols, how="left", validate="one_to_one")
-    print(f"Loaded existing labels from {label_file}")
 else:
+    # Only CSV/event mode reads its previously saved frame-level labels.
+    df_stretch_labeled = df_stretch_labeled.drop(columns=label_cols, errors="ignore")
     df_stretch_labeled["is_defender"] = False
     df_stretch_labeled["guards_player_id"] = -1
-    print(f"No saved label file found. Starting fresh: {label_file}")
 
-# Fill defaults for frames/players that have not yet been labeled
+    if os.path.exists(label_file):
+        saved_labels = pd.read_csv(label_file)
+        missing = set(key_cols + label_cols) - set(saved_labels.columns)
+        if missing:
+            raise ValueError(f"Saved label file is missing columns: {sorted(missing)}")
+
+        saved_labels = saved_labels[key_cols + label_cols].drop_duplicates(
+            subset=key_cols, keep="last"
+        ).copy()
+        saved_labels["is_defender"] = saved_labels["is_defender"].astype(str).str.lower().isin(
+            ["true", "1", "yes"]
+        )
+        saved_labels["guards_player_id"] = pd.to_numeric(
+            saved_labels["guards_player_id"], errors="coerce"
+        )
+        saved_labels = saved_labels.rename(columns={
+            "is_defender": "is_defender_saved",
+            "guards_player_id": "guards_player_id_saved",
+        })
+        df_stretch_labeled = df_stretch_labeled.merge(
+            saved_labels, on=key_cols, how="left", validate="one_to_one"
+        )
+        df_stretch_labeled["is_defender"] = df_stretch_labeled["is_defender_saved"].combine_first(
+            df_stretch_labeled["is_defender"]
+        )
+        df_stretch_labeled["guards_player_id"] = df_stretch_labeled[
+            "guards_player_id_saved"
+        ].combine_first(df_stretch_labeled["guards_player_id"])
+        df_stretch_labeled = df_stretch_labeled.drop(
+            columns=["is_defender_saved", "guards_player_id_saved"]
+        )
+        print(f"Loaded existing labels from {label_file}")
+    else:
+        print(f"No saved label file found. Starting fresh: {label_file}")
+
+# Reassert public roles as an invariant; guard assignments remain fresh in NPZ mode.
+if read_public_data:
+    df_stretch_labeled["is_defender"] = df_stretch_labeled["player_id"].isin(defender_id_set)
+
 df_stretch_labeled["is_defender"] = df_stretch_labeled["is_defender"].fillna(False).astype(bool)
-df_stretch_labeled["guards_player_id"] = pd.to_numeric(df_stretch_labeled["guards_player_id"], errors="coerce").fillna(-1).astype(int)
-
-# The ball should never be labeled as a defender
+df_stretch_labeled["guards_player_id"] = pd.to_numeric(
+    df_stretch_labeled["guards_player_id"], errors="coerce"
+).fillna(-1).astype(int)
 ball_mask = df_stretch_labeled["player_id"] == -1
 df_stretch_labeled.loc[ball_mask, "is_defender"] = False
 df_stretch_labeled.loc[ball_mask, "guards_player_id"] = -1
 
-frame_times = sorted(df_stretch_labeled["game_clock"].unique(), reverse=True)
-
+# The public clip is chronological by `time`; the original CSV workflow remains game-clock descending.
+frame_times = sorted(df_stretch_labeled[frame_col].unique(), reverse=not read_public_data)
 if len(frame_times) == 0:
     raise ValueError("No valid frames found.")
-
-team_colors = {team_ids[0]: "tab:blue", team_ids[1]: "tab:orange"}
-
-
 
 # ============================================================
 # 5. Build interactive figure
@@ -250,15 +344,16 @@ guard_ax = fig.add_axes([0.80, 0.64, 0.17, 0.055])
 defender_box = TextBox(defender_ax, "Defender ID", initial="", label_pad=0.08)
 guard_box = TextBox(guard_ax, "Guard ID", initial="-1", label_pad=0.08)
 
-team_ax = fig.add_axes([0.82, 0.44, 0.14, 0.12])
-team_labels = [f"{team_map.get(str(t), ('Unknown', ''))[0]} {team_map.get(str(t), ('Unknown', ''))[1]}" for t in team_ids]
-team_radio = RadioButtons(team_ax, team_labels, active=0)
-fig.text(0.80, 0.57, "Select team")
+if not read_public_data:
+    team_ax = fig.add_axes([0.82, 0.44, 0.14, 0.12])
+    team_labels = [f"{team_map.get(str(t), ('Unknown', ''))[0]} {team_map.get(str(t), ('Unknown', ''))[1]}" for t in team_ids]
+    team_radio = RadioButtons(team_ax, team_labels, active=0)
+    fig.text(0.80, 0.57, "Select team")
 
-team_def_ax = fig.add_axes([0.80, 0.35, 0.17, 0.055])
-team_off_ax = fig.add_axes([0.80, 0.28, 0.17, 0.055])
-team_def_button = Button(team_def_ax, "Team: Defenders")
-team_off_button = Button(team_off_ax, "Team: Offense")
+    team_def_ax = fig.add_axes([0.80, 0.35, 0.17, 0.055])
+    team_off_ax = fig.add_axes([0.80, 0.28, 0.17, 0.055])
+    team_def_button = Button(team_def_ax, "Team: Defenders")
+    team_off_button = Button(team_off_ax, "Team: Offense")
 
 mark_def_ax = fig.add_axes([0.80, 0.18, 0.17, 0.055])
 assign_ax = fig.add_axes([0.80, 0.11, 0.17, 0.055])
@@ -267,6 +362,8 @@ clear_ax = fig.add_axes([0.80, 0.04, 0.17, 0.055])
 mark_def_button = Button(mark_def_ax, "Set defender = True")
 assign_button = Button(assign_ax, "Assign guard")
 clear_button = Button(clear_ax, "Clear guard")
+if read_public_data:
+    mark_def_ax.set_visible(False)
 
 save_ax = fig.add_axes([0.34, 0.06, 0.18, 0.05])
 save_button = Button(save_ax, "Save Labeled CSV")
@@ -294,7 +391,7 @@ def player_rows(player_id):
 
 
 def current_frame_player_rows(player_id):
-    return (df_stretch_labeled["game_clock"] == current_frame_time()) & (df_stretch_labeled["player_id"] == player_id)
+    return (df_stretch_labeled[frame_col] == current_frame_time()) & (df_stretch_labeled["player_id"] == player_id)
 
 
 # ============================================================
@@ -303,7 +400,7 @@ def current_frame_player_rows(player_id):
 
 def render_frame(_=None):
     frame_time = current_frame_time()
-    frame = df_stretch_labeled[df_stretch_labeled["game_clock"] == frame_time]
+    frame = df_stretch_labeled[df_stretch_labeled[frame_col] == frame_time]
 
     ax.clear()
 
@@ -314,7 +411,11 @@ def render_frame(_=None):
         if is_ball:
             color, marker, size = "black", "*", 180
         else:
-            color, marker, size = team_colors.get(row["team_id"], "gray"), "o", 85
+            if read_public_data:
+                color = "tab:blue" if bool(row["is_defender"]) else "tab:orange"
+            else:
+                color = team_colors.get(row["team_id"], "gray")
+            marker, size = "o", 85
 
         ax.scatter(row["x_loc"], row["y_loc"], color=color, marker=marker, s=size, edgecolors="white" if not is_ball else "black", linewidths=0.7, zorder=3)
 
@@ -331,9 +432,13 @@ def render_frame(_=None):
     ax.plot([0, 94, 94, 0, 0], [0, 0, 50, 50, 0], color="black", linewidth=1)
     ax.axvline(47, color="gray", linestyle="--", linewidth=1)
 
-    for tid in team_ids:
-        team_name, home_away = team_map.get(str(tid), ("Unknown", ""))
-        ax.scatter([], [], color=team_colors[tid], label=f"{team_name} {home_away}")
+    if read_public_data:
+        ax.scatter([], [], color="tab:blue", label="Defender")
+        ax.scatter([], [], color="tab:orange", label="Offensive player")
+    else:
+        for tid in team_ids:
+            team_name, home_away = team_map.get(str(tid), ("Unknown", ""))
+            ax.scatter([], [], color=team_colors[tid], label=f"{team_name} {home_away}")
 
     ax.scatter([], [], color="black", marker="*", s=100, label="Ball")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=3, frameon=True, fontsize=9)
@@ -343,7 +448,8 @@ def render_frame(_=None):
     ax.set_aspect("equal")
     ax.set_xlabel("X Location")
     ax.set_ylabel("Y Location")
-    ax.set_title(f"Frame {int(frame_slider.val) + 1}/{len(frame_times)} | Game clock: {frame_time:.2f} | Event {event}")
+    possession_label = possession_id
+    ax.set_title(f"Frame {int(frame_slider.val) + 1}/{len(frame_times)} | Game clock: {frame['game_clock'].iloc[0]:.2f} | {possession_label}")
 
     status_text.set_text(f"Rows: {len(frame)} | Players: {(frame['player_id'] != -1).sum()} | Ball: {(frame['player_id'] == -1).sum()}")
     if fig.canvas.manager is not None:
@@ -368,38 +474,61 @@ def go_next(_):
         current_time = frame_times[current_idx]
         next_time = frame_times[current_idx + 1]
 
-        current_frame = df_stretch_labeled[df_stretch_labeled["game_clock"] == current_time]
-        next_frame = df_stretch_labeled[df_stretch_labeled["game_clock"] == next_time]
+        current_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == current_time]
+        next_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == next_time]
 
-        # Copy labels only if the entire next frame is unlabeled
-        next_frame_labeled = next_frame["is_defender"].fillna(False).astype(bool) | (next_frame["guards_player_id"].fillna(-1) != -1)
-
-        if not next_frame_labeled.any():
+        if read_public_data:
+            # Fill only missing defender assignments. A partially labeled frame
+            # must not block carry-forward for its other defenders, and existing
+            # non-empty assignments must never be overwritten.
             current_frame_players = current_frame.set_index("player_id")
-
-            for idx, row in next_frame.iterrows():
-                player_id = row["player_id"]
-
-                if player_id in current_frame_players.index:
-                    df_stretch_labeled.loc[idx, ["is_defender", "guards_player_id"]] = current_frame_players.loc[player_id, ["is_defender", "guards_player_id"]].values
+            for idx, row in next_frame[next_frame["is_defender"]].iterrows():
+                player_id = int(row["player_id"])
+                current_guard = int(row["guards_player_id"]) if pd.notna(row["guards_player_id"]) else -1
+                previous_guard = (
+                    int(current_frame_players.loc[player_id, "guards_player_id"])
+                    if player_id in current_frame_players.index
+                    and pd.notna(current_frame_players.loc[player_id, "guards_player_id"])
+                    else -1
+                )
+                if current_guard == -1 and previous_guard != -1:
+                    df_stretch_labeled.loc[idx, "guards_player_id"] = previous_guard
+        else:
+            next_frame_labeled = next_frame["is_defender"].fillna(False).astype(bool) | (next_frame["guards_player_id"].fillna(-1) != -1)
+            if not next_frame_labeled.any():
+                current_frame_players = current_frame.set_index("player_id")
+                for idx, row in next_frame.iterrows():
+                    player_id = row["player_id"]
+                    if player_id in current_frame_players.index:
+                        df_stretch_labeled.loc[idx, ["is_defender", "guards_player_id"]] = current_frame_players.loc[player_id, ["is_defender", "guards_player_id"]].values
 
         # Advance to the next frame
         frame_slider.set_val(current_idx + 1)
 
 def copy_labels_if_frame_unlabeled(current_time, next_time):
-    current_frame = df_stretch_labeled[df_stretch_labeled["game_clock"] == current_time]
-    next_frame = df_stretch_labeled[df_stretch_labeled["game_clock"] == next_time]
+    current_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == current_time]
+    next_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == next_time]
 
-    next_frame_labeled = next_frame["is_defender"].fillna(False).astype(bool) | (next_frame["guards_player_id"].fillna(-1) != -1)
-
-    if not next_frame_labeled.any():
-        current_frame_players = current_frame.set_index("player_id")
-
-        for idx, row in next_frame.iterrows():
-            player_id = row["player_id"]
-
-            if player_id in current_frame_players.index:
-                df_stretch_labeled.loc[idx, ["is_defender", "guards_player_id"]] = current_frame_players.loc[player_id, ["is_defender", "guards_player_id"]].values
+    current_frame_players = current_frame.set_index("player_id")
+    if read_public_data:
+        for idx, row in next_frame[next_frame["is_defender"]].iterrows():
+            player_id = int(row["player_id"])
+            next_guard = int(row["guards_player_id"]) if pd.notna(row["guards_player_id"]) else -1
+            previous_guard = (
+                int(current_frame_players.loc[player_id, "guards_player_id"])
+                if player_id in current_frame_players.index
+                and pd.notna(current_frame_players.loc[player_id, "guards_player_id"])
+                else -1
+            )
+            if next_guard == -1 and previous_guard != -1:
+                df_stretch_labeled.loc[idx, "guards_player_id"] = previous_guard
+    else:
+        next_frame_labeled = next_frame["is_defender"].fillna(False).astype(bool) | (next_frame["guards_player_id"].fillna(-1) != -1)
+        if not next_frame_labeled.any():
+            for idx, row in next_frame.iterrows():
+                player_id = row["player_id"]
+                if player_id in current_frame_players.index:
+                    df_stretch_labeled.loc[idx, ["is_defender", "guards_player_id"]] = current_frame_players.loc[player_id, ["is_defender", "guards_player_id"]].values
 
 
 def go_next_n(n):
@@ -442,6 +571,8 @@ def go_next_no_copy(_):
 
 def set_player_defender(_):
     try:
+        if read_public_data:
+            raise ValueError("In public-data mode, defender roles are fixed by defender_ids in the NPZ file.")
         pid = get_player_id(defender_box.text)
 
         if pid == -1 or not player_rows(pid).any():
@@ -463,11 +594,16 @@ def assign_guard(_):
         if defender_id == -1 or not player_rows(defender_id).any():
             raise ValueError("Enter a valid player ID for the defender.")
 
+        if read_public_data and defender_id not in defender_id_set:
+            raise ValueError(f"Player {defender_id} is not listed in defender_ids in the NPZ file.")
         if guard_id != -1 and (guard_id == defender_id or not player_rows(guard_id).any()):
             raise ValueError("Guard ID must be another existing player or -1.")
+        if read_public_data and guard_id != -1 and guard_id not in offensive_id_set:
+            raise ValueError(f"Player {guard_id} is not listed in offensive_ids in the NPZ file.")
 
         mask = current_frame_player_rows(defender_id)
-        df_stretch_labeled.loc[mask, "is_defender"] = True
+        if not read_public_data:
+            df_stretch_labeled.loc[mask, "is_defender"] = True
         df_stretch_labeled.loc[mask, "guards_player_id"] = guard_id
         render_frame()
 
@@ -482,6 +618,8 @@ def clear_guard(_):
 
         if defender_id == -1 or not player_rows(defender_id).any():
             raise ValueError("Enter a valid player ID for the defender.")
+        if read_public_data and defender_id not in defender_id_set:
+            raise ValueError(f"Player {defender_id} is not listed in defender_ids in the NPZ file.")
 
         df_stretch_labeled.loc[current_frame_player_rows(defender_id), "guards_player_id"] = -1
         render_frame()
@@ -492,9 +630,10 @@ def clear_guard(_):
 
 def clear_current_frame_labels(_):
     frame_time = current_frame_time()
-    frame_mask = (df_stretch_labeled["game_clock"] == frame_time) & (df_stretch_labeled["player_id"] != -1)
+    frame_mask = (df_stretch_labeled[frame_col] == frame_time) & (df_stretch_labeled["player_id"] != -1)
 
-    df_stretch_labeled.loc[frame_mask, "is_defender"] = False
+    if not read_public_data:
+        df_stretch_labeled.loc[frame_mask, "is_defender"] = False
     df_stretch_labeled.loc[frame_mask, "guards_player_id"] = -1
 
     render_frame()
@@ -507,12 +646,13 @@ def clear_all_future_frame_labels(_):
     current_idx = int(frame_slider.val)
     future_times = frame_times[current_idx:]
     future_mask = (
-        df_stretch_labeled["game_clock"].isin(future_times)
+        df_stretch_labeled[frame_col].isin(future_times)
         & (df_stretch_labeled["player_id"] != -1)
     )
 
     rows_cleared = int(future_mask.sum())
-    df_stretch_labeled.loc[future_mask, "is_defender"] = False
+    if not read_public_data:
+        df_stretch_labeled.loc[future_mask, "is_defender"] = False
     df_stretch_labeled.loc[future_mask, "guards_player_id"] = -1
 
     render_frame()
@@ -528,11 +668,13 @@ def clear_all_future_frame_labels(_):
 # ============================================================
 
 def set_selected_team_defense(is_defender):
+    if read_public_data:
+        return
     selected_team_label = team_radio.value_selected
     selected_team = team_ids[team_labels.index(selected_team_label)]
     frame_time = current_frame_time()
 
-    team_mask = (df_stretch_labeled["game_clock"] == frame_time) & (df_stretch_labeled["team_id"] == selected_team) & (df_stretch_labeled["player_id"] != -1)
+    team_mask = (df_stretch_labeled[frame_col] == frame_time) & (df_stretch_labeled["team_id"] == selected_team) & (df_stretch_labeled["player_id"] != -1)
     df_stretch_labeled.loc[team_mask, "is_defender"] = is_defender
 
     if not is_defender:
@@ -541,18 +683,99 @@ def set_selected_team_defense(is_defender):
     render_frame()
 
 # ============================================================
-# 12. Save labeled data
+# 12. Save labeled data and possession-segment annotations
 # ============================================================
+
+def create_possession_annotations(df):
+    """Create five-row segments with an unchanged, fully assigned defensive matchup."""
+    output_columns = [
+        "possession_id", "possession_segment_id", "segment_start_game_clock_s",
+        "segment_end_game_clock_s", "defender_id", "guarded_offensive_player_id", "difficulty"
+    ]
+    player_data = df[df["player_id"] != -1].copy()
+    ordered_frames = sorted(player_data[frame_col].dropna().unique(), reverse=not read_public_data)
+
+    # Each frame is represented by a sorted tuple of (defender ID, guarded offensive ID).
+    frame_signatures = []
+    for frame_value in ordered_frames:
+        frame = player_data[player_data[frame_col] == frame_value]
+        defenders = frame[frame["is_defender"].astype(bool)].sort_values("player_id")
+        if len(defenders) != 5 or defenders["player_id"].nunique() != 5:
+            signature = None
+        else:
+            pairs = tuple(
+                (int(row.player_id), int(row.guards_player_id))
+                for row in defenders.itertuples()
+            )
+            signature = pairs
+        game_clock_value = float(frame["game_clock"].iloc[0])
+        frame_signatures.append((signature, game_clock_value))
+
+    # Run-length encode consecutive frames with exactly the same five assignments.
+    runs = []
+    current_signature = None
+    run_start_clock = None
+    run_end_clock = None
+    run_active = False
+
+    def finish_run():
+        if run_active and current_signature is not None:
+            runs.append((current_signature, run_start_clock, run_end_clock))
+
+    for signature, clock_value in frame_signatures:
+        if not run_active:
+            current_signature = signature
+            run_start_clock = run_end_clock = clock_value
+            run_active = True
+        elif signature == current_signature:
+            run_end_clock = clock_value
+        else:
+            finish_run()
+            current_signature = signature
+            run_start_clock = run_end_clock = clock_value
+            run_active = True
+    finish_run()
+
+    records = []
+    segment_number = 0
+    for signature, start_clock, end_clock in runs:
+        # Discard incomplete frames and any segment in which at least one defender is unassigned.
+        if signature is None or any(guard_id == -1 for _, guard_id in signature):
+            continue
+        segment_number += 1
+        segment_id = f"{possession_id}_S{segment_number:02d}"
+        for defender_id, offensive_id in signature:
+            records.append({
+                "possession_id": possession_id,
+                "possession_segment_id": segment_id,
+                "segment_start_game_clock_s": start_clock,
+                "segment_end_game_clock_s": end_clock,
+                "defender_id": defender_id,
+                "guarded_offensive_player_id": offensive_id,
+                "difficulty": ""
+            })
+
+    return pd.DataFrame(records, columns=output_columns)
 
 
 def save_labeled_csv(_):
-    output_file = f"event_{event}_labeled.csv"
+    # Save both outputs alongside the source data. In public-data mode,
+    # *_labeled.csv is output-only; it is deliberately never read at startup.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_file = label_file
     player_rows_mask = df_stretch_labeled["player_id"] != -1
     player_data = df_stretch_labeled.loc[player_rows_mask]
-    labeled_status = player_data.groupby("game_clock").apply(
-        lambda frame: frame["is_defender"].astype(bool).any() or (frame["guards_player_id"] != -1).any(),
-        include_groups=False
-    )
+    if read_public_data:
+        labeled_status = player_data.groupby(frame_col).apply(
+            lambda frame: (frame.loc[frame["is_defender"], "guards_player_id"] != -1).all()
+                          and int(frame["is_defender"].sum()) == 5,
+            include_groups=False
+        )
+    else:
+        labeled_status = player_data.groupby(frame_col).apply(
+            lambda frame: frame["is_defender"].astype(bool).any() or (frame["guards_player_id"] != -1).any(),
+            include_groups=False
+        )
     unlabeled_frames = labeled_status[~labeled_status].index.tolist()
 
     if unlabeled_frames:
@@ -563,23 +786,27 @@ def save_labeled_csv(_):
             f"There are {len(unlabeled_frames)} unlabeled frames out of {len(frame_times)}.\n\nDo you want to save the CSV anyway?"
         )
         root.destroy()
-
         if not answer:
             status_text.set_text("CSV save cancelled.")
             fig.canvas.draw_idle()
             return
 
     try:
-        df_to_save = df_stretch_labeled.sort_values(["game_clock", "player_id"], ascending=[False, True]).copy()
+        df_to_save = df_stretch_labeled.sort_values([frame_col, "player_id"], ascending=[not read_public_data, True]).copy()
+        df_to_save = df_to_save.drop(columns=["_frame_idx"], errors="ignore")
         df_to_save.to_csv(output_file, index=False)
-        status_text.set_text(f"Saved: {output_file}")
-        print(f"Saved {len(df_to_save)} rows across {df_to_save['game_clock'].nunique()} frames to {output_file}")
+
+        annotations = create_possession_annotations(df_stretch_labeled)
+        annotations.to_csv(annotation_file, index=False)
+
+        status_text.set_text(f"Saved: {output_file} and {annotation_file}")
+        print(f"Saved {len(df_to_save)} labeled rows across {df_to_save[frame_col].nunique()} frames to {output_file}")
+        print(f"Saved {len(annotations)} annotation rows ({len(annotations) // 5} segments) to {annotation_file}")
     except OSError as e:
         status_text.set_text(f"Could not save CSV: {e}")
         print(f"Could not save CSV: {e}")
 
     fig.canvas.draw_idle()
-
 
 
 # ============================================================
@@ -592,11 +819,13 @@ next_button.on_clicked(go_next)
 next_no_copy_button.on_clicked(go_next_no_copy)
 next_10_button.on_clicked(go_next_10)
 next_50_button.on_clicked(go_next_50)
-mark_def_button.on_clicked(set_player_defender)
+if not read_public_data:
+    mark_def_button.on_clicked(set_player_defender)
 assign_button.on_clicked(assign_guard)
 clear_button.on_clicked(clear_guard)
-team_def_button.on_clicked(lambda _: set_selected_team_defense(True))
-team_off_button.on_clicked(lambda _: set_selected_team_defense(False))
+if not read_public_data:
+    team_def_button.on_clicked(lambda _: set_selected_team_defense(True))
+    team_off_button.on_clicked(lambda _: set_selected_team_defense(False))
 clear_frame_button.on_clicked(clear_current_frame_labels)
 clear_future_labels_button.on_clicked(clear_all_future_frame_labels)
 save_button.on_clicked(save_labeled_csv)
@@ -610,4 +839,3 @@ except (AttributeError, tk.TclError):
     pass
 
 plt.show()
-
