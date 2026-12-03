@@ -1,6 +1,6 @@
 
 
-# Defensive Assignment Model
+# Defensive Assignment Model - Basketball Project for the MITxT 2.980x Sports Analytics Course
 
 This project trains two classifiers for defensive matchup prediction and provides the `Model` adapter used by the submission/evaluation environment.
 
