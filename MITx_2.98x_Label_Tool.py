@@ -12,12 +12,13 @@ from pathlib import Path
 # 1. Load and prepare tracking data
 # ============================================================
 
-read_public_data = False
+npz_mode_active = False
 public_data_filepath = "public_data/0021500001_P1_E0002.npz"
 
 # Used only in CSV mode.
 traj_filepath = "data/0021500436-tracking.csv"
 event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
+possession_number = 1  # Starting possession number; additional possessions in the event are numbered consecutively.
 #event = 452  # Holiday 2' Jump Bank Shot (9 PTS)
 #event = 549  # Wade 16' Fadeaway Jumper (15 PTS)
 #event = 556  # MISS Wade 6' Jump Bank Shot
@@ -27,7 +28,7 @@ event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
 
 team_map = {"1610612748": ("Miami", "(H)"), "1610612740": ("New Orleans", "(A)")}
 
-if read_public_data:
+if npz_mode_active:
     public_path = Path(public_data_filepath)
     possession_id = public_path.stem
     output_dir = public_path.parent
@@ -108,9 +109,30 @@ if read_public_data:
     team_ids = []
     team_colors = {}
 else:
-    possession_id = str(event)
-    output_dir = Path("data")
-    label_file = output_dir / f"event_{event}_labeled.csv"
+    tracking_path = Path(traj_filepath)
+    tracking_filename = tracking_path.name
+    tracking_suffix = "-tracking.csv"
+    if not tracking_filename.endswith(tracking_suffix):
+        raise ValueError(
+            f"Expected traj_filepath to end with '{tracking_suffix}', got: {tracking_filename}"
+        )
+    game_id = tracking_filename[:-len(tracking_suffix)]
+    if not game_id:
+        raise ValueError(f"Could not extract game_id from traj_filepath: {traj_filepath}")
+
+    try:
+        possession_number_int = int(possession_number)
+        event_int = int(event)
+    except (TypeError, ValueError):
+        raise ValueError("possession_number and event must be integers.")
+    if possession_number_int < 1:
+        raise ValueError("possession_number must be a positive integer.")
+    if event_int < 0:
+        raise ValueError("event must be non-negative.")
+
+    possession_id = f"{game_id}_P{possession_number_int}_E{event_int:04d}"
+    output_dir = tracking_path.parent
+    label_file = output_dir / f"event_{event_int}_labeled.csv"
     annotation_file = output_dir / f"my_annotations_{possession_id}.csv"
     frame_col = "game_clock"
     traj = pd.read_csv(traj_filepath)
@@ -163,7 +185,7 @@ print("Game clock min:", df_stretch["game_clock"].min())
 # ============================================================
 
 required_cols = {frame_col, "game_clock", "player_id", "x_loc", "y_loc"}
-if not read_public_data:
+if not npz_mode_active:
     required_cols.add("team_id")
 missing_cols = required_cols - set(df_stretch.columns)
 if missing_cols:
@@ -184,7 +206,7 @@ invalid = frame_checks[(frame_checks["players"] != 10) | (frame_checks["unique_i
 if not invalid.empty:
     raise ValueError(f"Some frames do not contain exactly 10 distinct players and one ball.\nInvalid frames:\n{invalid}")
 
-if not read_public_data:
+if not npz_mode_active:
     team_ids = sorted(df_stretch.loc[~ball_mask, "team_id"].dropna().unique(), key=str)
     if len(team_ids) != 2:
         raise ValueError(f"Expected exactly 2 teams, found {team_ids}")
@@ -201,7 +223,7 @@ polyorder = 2
 dt = 0.04
 mode = "interp"
 
-df_stretch_smoothed_motion = df_stretch.copy().sort_values(["player_id", frame_col], ascending=[True, read_public_data])
+df_stretch_smoothed_motion = df_stretch.copy().sort_values(["player_id", frame_col], ascending=[True, npz_mode_active])
 
 for player_id, indices in df_stretch_smoothed_motion.groupby("player_id").groups.items():
     player_data = df_stretch_smoothed_motion.loc[indices]
@@ -239,7 +261,7 @@ key_cols = [frame_col, "player_id"]
 df_stretch_labeled = df_stretch_smoothed_motion.copy()
 
 
-if read_public_data:
+if npz_mode_active:
     # Public-data mode always starts from the NPZ source alone.
     # Neither the frame-level *_labeled.csv nor my_annotations_*.csv is read.
     # Player roles are fixed by the defender_ids/offensive_ids arrays, and all
@@ -292,7 +314,7 @@ else:
         print(f"No saved label file found. Starting fresh: {label_file}")
 
 # Reassert public roles as an invariant; guard assignments remain fresh in NPZ mode.
-if read_public_data:
+if npz_mode_active:
     df_stretch_labeled["is_defender"] = df_stretch_labeled["player_id"].isin(defender_id_set)
 
 df_stretch_labeled["is_defender"] = df_stretch_labeled["is_defender"].fillna(False).astype(bool)
@@ -304,7 +326,7 @@ df_stretch_labeled.loc[ball_mask, "is_defender"] = False
 df_stretch_labeled.loc[ball_mask, "guards_player_id"] = -1
 
 # The public clip is chronological by `time`; the original CSV workflow remains game-clock descending.
-frame_times = sorted(df_stretch_labeled[frame_col].unique(), reverse=not read_public_data)
+frame_times = sorted(df_stretch_labeled[frame_col].unique(), reverse=not npz_mode_active)
 if len(frame_times) == 0:
     raise ValueError("No valid frames found.")
 
@@ -344,7 +366,7 @@ guard_ax = fig.add_axes([0.80, 0.64, 0.17, 0.055])
 defender_box = TextBox(defender_ax, "Defender ID", initial="", label_pad=0.08)
 guard_box = TextBox(guard_ax, "Guard ID", initial="-1", label_pad=0.08)
 
-if not read_public_data:
+if not npz_mode_active:
     team_ax = fig.add_axes([0.82, 0.44, 0.14, 0.12])
     team_labels = [f"{team_map.get(str(t), ('Unknown', ''))[0]} {team_map.get(str(t), ('Unknown', ''))[1]}" for t in team_ids]
     team_radio = RadioButtons(team_ax, team_labels, active=0)
@@ -362,7 +384,7 @@ clear_ax = fig.add_axes([0.80, 0.04, 0.17, 0.055])
 mark_def_button = Button(mark_def_ax, "Set defender = True")
 assign_button = Button(assign_ax, "Assign guard")
 clear_button = Button(clear_ax, "Clear guard")
-if read_public_data:
+if npz_mode_active:
     mark_def_ax.set_visible(False)
 
 save_ax = fig.add_axes([0.34, 0.06, 0.18, 0.05])
@@ -411,7 +433,7 @@ def render_frame(_=None):
         if is_ball:
             color, marker, size = "black", "*", 180
         else:
-            if read_public_data:
+            if npz_mode_active:
                 color = "tab:blue" if bool(row["is_defender"]) else "tab:orange"
             else:
                 color = team_colors.get(row["team_id"], "gray")
@@ -432,7 +454,7 @@ def render_frame(_=None):
     ax.plot([0, 94, 94, 0, 0], [0, 0, 50, 50, 0], color="black", linewidth=1)
     ax.axvline(47, color="gray", linestyle="--", linewidth=1)
 
-    if read_public_data:
+    if npz_mode_active:
         ax.scatter([], [], color="tab:blue", label="Defender")
         ax.scatter([], [], color="tab:orange", label="Offensive player")
     else:
@@ -448,8 +470,14 @@ def render_frame(_=None):
     ax.set_aspect("equal")
     ax.set_xlabel("X Location")
     ax.set_ylabel("Y Location")
-    possession_label = possession_id
-    ax.set_title(f"Frame {int(frame_slider.val) + 1}/{len(frame_times)} | Game clock: {frame['game_clock'].iloc[0]:.2f} | {possession_label}")
+    if npz_mode_active:
+        header_label = possession_id
+    else:
+        header_label = f"Game ID: {game_id} | Event ID: {event_int}"
+    ax.set_title(
+        f"Frame {int(frame_slider.val) + 1}/{len(frame_times)} | "
+        f"Game clock: {frame['game_clock'].iloc[0]:.2f} | {header_label}"
+    )
 
     status_text.set_text(f"Rows: {len(frame)} | Players: {(frame['player_id'] != -1).sum()} | Ball: {(frame['player_id'] == -1).sum()}")
     if fig.canvas.manager is not None:
@@ -477,7 +505,7 @@ def go_next(_):
         current_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == current_time]
         next_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == next_time]
 
-        if read_public_data:
+        if npz_mode_active:
             # Fill only missing defender assignments. A partially labeled frame
             # must not block carry-forward for its other defenders, and existing
             # non-empty assignments must never be overwritten.
@@ -510,7 +538,7 @@ def copy_labels_if_frame_unlabeled(current_time, next_time):
     next_frame = df_stretch_labeled[df_stretch_labeled[frame_col] == next_time]
 
     current_frame_players = current_frame.set_index("player_id")
-    if read_public_data:
+    if npz_mode_active:
         for idx, row in next_frame[next_frame["is_defender"]].iterrows():
             player_id = int(row["player_id"])
             next_guard = int(row["guards_player_id"]) if pd.notna(row["guards_player_id"]) else -1
@@ -571,7 +599,7 @@ def go_next_no_copy(_):
 
 def set_player_defender(_):
     try:
-        if read_public_data:
+        if npz_mode_active:
             raise ValueError("In public-data mode, defender roles are fixed by defender_ids in the NPZ file.")
         pid = get_player_id(defender_box.text)
 
@@ -594,15 +622,15 @@ def assign_guard(_):
         if defender_id == -1 or not player_rows(defender_id).any():
             raise ValueError("Enter a valid player ID for the defender.")
 
-        if read_public_data and defender_id not in defender_id_set:
+        if npz_mode_active and defender_id not in defender_id_set:
             raise ValueError(f"Player {defender_id} is not listed in defender_ids in the NPZ file.")
         if guard_id != -1 and (guard_id == defender_id or not player_rows(guard_id).any()):
             raise ValueError("Guard ID must be another existing player or -1.")
-        if read_public_data and guard_id != -1 and guard_id not in offensive_id_set:
+        if npz_mode_active and guard_id != -1 and guard_id not in offensive_id_set:
             raise ValueError(f"Player {guard_id} is not listed in offensive_ids in the NPZ file.")
 
         mask = current_frame_player_rows(defender_id)
-        if not read_public_data:
+        if not npz_mode_active:
             df_stretch_labeled.loc[mask, "is_defender"] = True
         df_stretch_labeled.loc[mask, "guards_player_id"] = guard_id
         render_frame()
@@ -618,7 +646,7 @@ def clear_guard(_):
 
         if defender_id == -1 or not player_rows(defender_id).any():
             raise ValueError("Enter a valid player ID for the defender.")
-        if read_public_data and defender_id not in defender_id_set:
+        if npz_mode_active and defender_id not in defender_id_set:
             raise ValueError(f"Player {defender_id} is not listed in defender_ids in the NPZ file.")
 
         df_stretch_labeled.loc[current_frame_player_rows(defender_id), "guards_player_id"] = -1
@@ -632,7 +660,7 @@ def clear_current_frame_labels(_):
     frame_time = current_frame_time()
     frame_mask = (df_stretch_labeled[frame_col] == frame_time) & (df_stretch_labeled["player_id"] != -1)
 
-    if not read_public_data:
+    if not npz_mode_active:
         df_stretch_labeled.loc[frame_mask, "is_defender"] = False
     df_stretch_labeled.loc[frame_mask, "guards_player_id"] = -1
 
@@ -651,7 +679,7 @@ def clear_all_future_frame_labels(_):
     )
 
     rows_cleared = int(future_mask.sum())
-    if not read_public_data:
+    if not npz_mode_active:
         df_stretch_labeled.loc[future_mask, "is_defender"] = False
     df_stretch_labeled.loc[future_mask, "guards_player_id"] = -1
 
@@ -668,16 +696,30 @@ def clear_all_future_frame_labels(_):
 # ============================================================
 
 def set_selected_team_defense(is_defender):
-    if read_public_data:
+    """Set one team as defense and keep the two teams' roles mutually exclusive."""
+    if npz_mode_active:
         return
     selected_team_label = team_radio.value_selected
     selected_team = team_ids[team_labels.index(selected_team_label)]
     frame_time = current_frame_time()
 
-    team_mask = (df_stretch_labeled[frame_col] == frame_time) & (df_stretch_labeled["team_id"] == selected_team) & (df_stretch_labeled["player_id"] != -1)
-    df_stretch_labeled.loc[team_mask, "is_defender"] = is_defender
+    frame_players = (
+        (df_stretch_labeled[frame_col] == frame_time)
+        & (df_stretch_labeled["player_id"] != -1)
+    )
+    team_mask = frame_players & (df_stretch_labeled["team_id"] == selected_team)
 
-    if not is_defender:
+    if is_defender:
+        # When a team becomes the defense, the opposing team must become offense.
+        # This makes possession changes detectable from the frame-level labels.
+        newly_defending = team_mask & ~df_stretch_labeled["is_defender"].astype(bool)
+        opposing_mask = frame_players & (df_stretch_labeled["team_id"] != selected_team)
+        df_stretch_labeled.loc[opposing_mask, "is_defender"] = False
+        df_stretch_labeled.loc[opposing_mask, "guards_player_id"] = -1
+        df_stretch_labeled.loc[newly_defending, "guards_player_id"] = -1
+        df_stretch_labeled.loc[team_mask, "is_defender"] = True
+    else:
+        df_stretch_labeled.loc[team_mask, "is_defender"] = False
         df_stretch_labeled.loc[team_mask, "guards_player_id"] = -1
 
     render_frame()
@@ -686,20 +728,81 @@ def set_selected_team_defense(is_defender):
 # 12. Save labeled data and possession-segment annotations
 # ============================================================
 
-def create_possession_annotations(df):
-    """Create five-row segments with an unchanged, fully assigned defensive matchup."""
+def identify_csv_possessions(df):
+    """Return consecutive possession runs, split whenever the defending team changes.
+
+    A frame identifies a defensive team only when it has exactly five distinct
+    defenders and all five belong to the same team. Incompletely labeled or
+    ambiguous frames are skipped rather than assigned to the wrong possession.
+    """
+    ordered_frames = sorted(df[frame_col].dropna().unique(), reverse=True)
+    possession_runs = []
+    current_team = None
+    current_frames = []
+    ambiguous_frames = 0
+
+    for frame_value in ordered_frames:
+        frame = df[(df[frame_col] == frame_value) & (df["player_id"] != -1)]
+        defenders = frame[frame["is_defender"].fillna(False).astype(bool)]
+
+        defensive_team = None
+        if len(defenders) == 5 and defenders["player_id"].nunique() == 5:
+            defender_teams = defenders["team_id"].dropna().unique()
+            if len(defender_teams) == 1:
+                defensive_team = defender_teams[0]
+
+        if defensive_team is None:
+            ambiguous_frames += 1
+            # Ignore unclassified frames. If the next classified frame has the
+            # same defense, it remains in the same possession; a different team
+            # starts a new possession below.
+            continue
+
+        if current_team is None:
+            current_team = defensive_team
+            current_frames = [frame_value]
+        elif defensive_team == current_team:
+            current_frames.append(frame_value)
+        else:
+            possession_runs.append((current_team, current_frames))
+            current_team = defensive_team
+            current_frames = [frame_value]
+
+    if current_team is not None and current_frames:
+        possession_runs.append((current_team, current_frames))
+
+    return possession_runs, ambiguous_frames
+
+
+def create_possession_annotations(
+    df,
+    possession_id_for_output=None,
+    defensive_team_id=None,
+    ordered_frame_values=None,
+):
+    """Create five-row matchup segments for one possession."""
+    current_possession_id = possession_id if possession_id_for_output is None else possession_id_for_output
     output_columns = [
         "possession_id", "possession_segment_id", "segment_start_game_clock_s",
         "segment_end_game_clock_s", "defender_id", "guarded_offensive_player_id", "difficulty"
     ]
     player_data = df[df["player_id"] != -1].copy()
-    ordered_frames = sorted(player_data[frame_col].dropna().unique(), reverse=not read_public_data)
+    if ordered_frame_values is None:
+        ordered_frames = sorted(
+            player_data[frame_col].dropna().unique(),
+            reverse=not npz_mode_active,
+        )
+    else:
+        ordered_frames = list(ordered_frame_values)
 
-    # Each frame is represented by a sorted tuple of (defender ID, guarded offensive ID).
     frame_signatures = []
     for frame_value in ordered_frames:
         frame = player_data[player_data[frame_col] == frame_value]
-        defenders = frame[frame["is_defender"].astype(bool)].sort_values("player_id")
+        defenders = frame[frame["is_defender"].fillna(False).astype(bool)]
+        if defensive_team_id is not None:
+            defenders = defenders[defenders["team_id"] == defensive_team_id]
+        defenders = defenders.sort_values("player_id")
+
         if len(defenders) != 5 or defenders["player_id"].nunique() != 5:
             signature = None
         else:
@@ -708,6 +811,7 @@ def create_possession_annotations(df):
                 for row in defenders.itertuples()
             )
             signature = pairs
+
         game_clock_value = float(frame["game_clock"].iloc[0])
         frame_signatures.append((signature, game_clock_value))
 
@@ -739,20 +843,20 @@ def create_possession_annotations(df):
     records = []
     segment_number = 0
     for signature, start_clock, end_clock in runs:
-        # Discard incomplete frames and any segment in which at least one defender is unassigned.
+        # Exclude a segment if any defender has no assigned offensive player.
         if signature is None or any(guard_id == -1 for _, guard_id in signature):
             continue
         segment_number += 1
-        segment_id = f"{possession_id}_S{segment_number:02d}"
+        segment_id = f"{current_possession_id}_S{segment_number:02d}"
         for defender_id, offensive_id in signature:
             records.append({
-                "possession_id": possession_id,
+                "possession_id": current_possession_id,
                 "possession_segment_id": segment_id,
                 "segment_start_game_clock_s": start_clock,
                 "segment_end_game_clock_s": end_clock,
                 "defender_id": defender_id,
                 "guarded_offensive_player_id": offensive_id,
-                "difficulty": ""
+                "difficulty": "",
             })
 
     return pd.DataFrame(records, columns=output_columns)
@@ -765,7 +869,7 @@ def save_labeled_csv(_):
     output_file = label_file
     player_rows_mask = df_stretch_labeled["player_id"] != -1
     player_data = df_stretch_labeled.loc[player_rows_mask]
-    if read_public_data:
+    if npz_mode_active:
         labeled_status = player_data.groupby(frame_col).apply(
             lambda frame: (frame.loc[frame["is_defender"], "guards_player_id"] != -1).all()
                           and int(frame["is_defender"].sum()) == 5,
@@ -792,19 +896,67 @@ def save_labeled_csv(_):
             return
 
     try:
-        df_to_save = df_stretch_labeled.sort_values([frame_col, "player_id"], ascending=[not read_public_data, True]).copy()
+        df_to_save = df_stretch_labeled.sort_values([frame_col, "player_id"], ascending=[not npz_mode_active, True]).copy()
         df_to_save = df_to_save.drop(columns=["_frame_idx"], errors="ignore")
         df_to_save.to_csv(output_file, index=False)
 
-        annotations = create_possession_annotations(df_stretch_labeled)
-        annotations.to_csv(annotation_file, index=False)
+        annotation_files = []
+        if npz_mode_active:
+            # Public-data mode remains a single possession, as defined by its NPZ filename.
+            annotations = create_possession_annotations(df_stretch_labeled)
+            annotations.to_csv(annotation_file, index=False)
+            annotation_files.append(annotation_file)
+            print(
+                f"Saved {len(annotations)} annotation rows "
+                f"({len(annotations) // 5} segments) to {annotation_file}"
+            )
+        else:
+            # CSV event data can contain several possessions. A new possession
+            # starts whenever the team supplying the five defenders changes.
+            possession_runs, ambiguous_frames = identify_csv_possessions(df_stretch_labeled)
+            if ambiguous_frames:
+                print(
+                    f"Warning: skipped {ambiguous_frames} frame(s) where exactly five "
+                    "defenders from one team could not be identified."
+                )
 
-        status_text.set_text(f"Saved: {output_file} and {annotation_file}")
-        print(f"Saved {len(df_to_save)} labeled rows across {df_to_save[frame_col].nunique()} frames to {output_file}")
-        print(f"Saved {len(annotations)} annotation rows ({len(annotations) // 5} segments) to {annotation_file}")
-    except OSError as e:
-        status_text.set_text(f"Could not save CSV: {e}")
-        print(f"Could not save CSV: {e}")
+            for possession_idx, (defensive_team_id, possession_frames) in enumerate(possession_runs):
+                this_possession_number = possession_number_int + possession_idx
+                this_possession_id = f"{game_id}_P{this_possession_number}_E{event_int:04d}"
+                this_annotation_file = output_dir / f"my_annotations_{this_possession_id}.csv"
+                possession_mask = df_stretch_labeled[frame_col].isin(possession_frames)
+                possession_df = df_stretch_labeled.loc[possession_mask].copy()
+                annotations = create_possession_annotations(
+                    possession_df,
+                    possession_id_for_output=this_possession_id,
+                    defensive_team_id=defensive_team_id,
+                    ordered_frame_values=possession_frames,
+                )
+                # Write even an empty/header-only file: every detected possession
+                # gets its own annotation file, even when some matchups are incomplete.
+                annotations.to_csv(this_annotation_file, index=False)
+                annotation_files.append(this_annotation_file)
+                print(
+                    f"Saved possession {this_possession_id}: {len(annotations)} annotation rows "
+                    f"({len(annotations) // 5} segments) to {this_annotation_file}"
+                )
+
+            if not possession_runs:
+                print(
+                    "Warning: no possession could be identified. Ensure each labeled frame "
+                    "has exactly five defenders, all belonging to the same team."
+                )
+
+        status_text.set_text(
+            f"Saved: {output_file} | {len(annotation_files)} possession annotation file(s)"
+        )
+        print(
+            f"Saved {len(df_to_save)} labeled rows across "
+            f"{df_to_save[frame_col].nunique()} frames to {output_file}"
+        )
+    except (OSError, ValueError, KeyError) as e:
+        status_text.set_text(f"Could not save outputs: {e}")
+        print(f"Could not save outputs: {e}")
 
     fig.canvas.draw_idle()
 
@@ -819,11 +971,11 @@ next_button.on_clicked(go_next)
 next_no_copy_button.on_clicked(go_next_no_copy)
 next_10_button.on_clicked(go_next_10)
 next_50_button.on_clicked(go_next_50)
-if not read_public_data:
+if not npz_mode_active:
     mark_def_button.on_clicked(set_player_defender)
 assign_button.on_clicked(assign_guard)
 clear_button.on_clicked(clear_guard)
-if not read_public_data:
+if not npz_mode_active:
     team_def_button.on_clicked(lambda _: set_selected_team_defense(True))
     team_off_button.on_clicked(lambda _: set_selected_team_defense(False))
 clear_frame_button.on_clicked(clear_current_frame_labels)
