@@ -17,7 +17,7 @@ public_data_filepath = "public_data/0021500001_P1_E0002.npz"
 
 # Used only in CSV mode.
 traj_filepath = "data/0021500436-tracking.csv"
-event = 543  # Deng 25' 3PT Jump Shot (9 PTS)
+event = 549  # Deng 25' 3PT Jump Shot (9 PTS)
 possession_number = 1  # Starting possession number; additional possessions in the event are numbered consecutively.
 #event = 452  # Holiday 2' Jump Bank Shot (9 PTS)
 #event = 549  # Wade 16' Fadeaway Jumper (15 PTS)
@@ -862,6 +862,173 @@ def create_possession_annotations(
     return pd.DataFrame(records, columns=output_columns)
 
 
+def create_public_format_npz_for_csv_possession(
+    possession_df,
+    ordered_frame_values,
+    defensive_team_id,
+    output_path,
+    selected_event_id,
+):
+    """Export one CSV-derived possession using the public-data NPZ schema.
+
+    The schema is intentionally identical to the public-data input:
+    defense_xy, offense_xy, ball_xyz, defender_ids, offensive_ids, time,
+    game_clock, shot_clock, and block_id.
+
+    The five defender and five offensive IDs must remain constant throughout
+    a possession because the public-data schema stores one ID vector for the
+    whole clip.
+    """
+    if npz_mode_active:
+        raise RuntimeError("CSV-to-NPZ export must not run in public-data mode.")
+    if not ordered_frame_values:
+        raise ValueError("Cannot export an NPZ for a possession with no frames.")
+
+    # Candidate source column for the ball's vertical coordinate. The CSV
+    # tracking export commonly contains only x/y; in that case z is NaN.
+    z_candidates = ("ball_z", "z_loc", "ball_z_loc", "z", "ball_height", "height")
+    z_column = next((name for name in z_candidates if name in possession_df.columns), None)
+
+    first_frame = possession_df[possession_df[frame_col] == ordered_frame_values[0]]
+    first_players = first_frame[first_frame["player_id"] != -1]
+    first_defenders = first_players[first_players["team_id"] == defensive_team_id]
+    first_offense = first_players[first_players["team_id"] != defensive_team_id]
+
+    defender_ids = np.sort(first_defenders["player_id"].dropna().astype(int).unique())
+    offensive_ids = np.sort(first_offense["player_id"].dropna().astype(int).unique())
+    if defender_ids.shape != (5,):
+        raise ValueError(
+            f"Possession NPZ export requires exactly five defenders in its first frame; "
+            f"found {len(defender_ids)}."
+        )
+    if offensive_ids.shape != (5,):
+        raise ValueError(
+            f"Possession NPZ export requires exactly five offensive players in its first frame; "
+            f"found {len(offensive_ids)}."
+        )
+
+    T = len(ordered_frame_values)
+    defense_xy = np.empty((T, 5, 2), dtype=float)
+    offense_xy = np.empty((T, 5, 2), dtype=float)
+    ball_xyz = np.empty((T, 3), dtype=float)
+    game_clock_values = np.empty(T, dtype=float)
+    shot_clock_values = np.full(T, np.nan, dtype=float)
+    time_values_from_source = []
+    block_values = []
+
+    # Validate that the same five IDs stay on each side for the full
+    # possession, and collect each frame in chronological possession order.
+    for frame_idx, frame_value in enumerate(ordered_frame_values):
+        frame = possession_df[possession_df[frame_col] == frame_value]
+        players = frame[frame["player_id"] != -1]
+        defenders = players[players["team_id"] == defensive_team_id]
+        offense = players[players["team_id"] != defensive_team_id]
+
+        frame_defender_ids = np.sort(defenders["player_id"].dropna().astype(int).unique())
+        frame_offensive_ids = np.sort(offense["player_id"].dropna().astype(int).unique())
+        if not np.array_equal(frame_defender_ids, defender_ids):
+            raise ValueError(
+                f"Defensive lineup changes within this possession at frame {frame_value}; "
+                "the public NPZ schema requires five fixed defender IDs."
+            )
+        if not np.array_equal(frame_offensive_ids, offensive_ids):
+            raise ValueError(
+                f"Offensive lineup changes within this possession at frame {frame_value}; "
+                "the public NPZ schema requires five fixed offensive IDs."
+            )
+        if len(defenders) != 5 or len(offense) != 5:
+            raise ValueError(
+                f"Frame {frame_value} does not contain exactly five defenders and five "
+                "offensive players."
+            )
+
+        defenders_by_id = defenders.set_index("player_id")
+        offense_by_id = offense.set_index("player_id")
+        defense_xy[frame_idx] = defenders_by_id.loc[defender_ids, ["x_loc", "y_loc"]].to_numpy(dtype=float)
+        offense_xy[frame_idx] = offense_by_id.loc[offensive_ids, ["x_loc", "y_loc"]].to_numpy(dtype=float)
+
+        ball_rows = frame[frame["player_id"] == -1]
+        if len(ball_rows) != 1:
+            raise ValueError(f"Frame {frame_value} must contain exactly one ball row; found {len(ball_rows)}.")
+        ball_row = ball_rows.iloc[0]
+        ball_xyz[frame_idx, 0] = float(ball_row["x_loc"])
+        ball_xyz[frame_idx, 1] = float(ball_row["y_loc"])
+        ball_xyz[frame_idx, 2] = (
+            float(ball_row[z_column])
+            if z_column is not None and pd.notna(ball_row[z_column])
+            else np.nan
+        )
+
+        clock_values = pd.to_numeric(frame["game_clock"], errors="coerce").dropna().unique()
+        if len(clock_values) != 1:
+            raise ValueError(f"Frame {frame_value} has inconsistent or missing game_clock values.")
+        game_clock_values[frame_idx] = float(clock_values[0])
+
+        if "shot_clock" in frame.columns:
+            shot_values = pd.to_numeric(frame["shot_clock"], errors="coerce").dropna().unique()
+            if len(shot_values) > 1:
+                raise ValueError(f"Frame {frame_value} has inconsistent shot_clock values.")
+            if len(shot_values) == 1:
+                shot_clock_values[frame_idx] = float(shot_values[0])
+
+        if "time" in frame.columns:
+            time_values = pd.to_numeric(frame["time"], errors="coerce").dropna().unique()
+            time_values_from_source.append(float(time_values[0]) if len(time_values) == 1 else np.nan)
+        else:
+            time_values_from_source.append(np.nan)
+
+        if "block_id" in frame.columns:
+            values = frame["block_id"].dropna().unique()
+            block_values.append(values[0] if len(values) == 1 else selected_event_id)
+        elif "event_id" in frame.columns:
+            values = frame["event_id"].dropna().unique()
+            block_values.append(values[0] if len(values) == 1 else selected_event_id)
+        else:
+            block_values.append(selected_event_id)
+
+    # Public-data time is elapsed clip time. Reuse a source `time` vector only
+    # when it is complete and strictly increasing in possession order.
+    source_times = np.asarray(time_values_from_source, dtype=float)
+    if (
+        source_times.shape == (T,)
+        and np.isfinite(source_times).all()
+        and (T <= 1 or np.all(np.diff(source_times) > 0))
+    ):
+        time_values = source_times
+    else:
+        time_values = np.arange(T, dtype=float) * dt
+
+    block_ids = np.asarray(block_values)
+    if block_ids.dtype.kind == "O":
+        # Avoid object arrays so files remain readable with allow_pickle=False.
+        try:
+            block_ids = pd.to_numeric(pd.Series(block_values), errors="raise").to_numpy()
+        except (TypeError, ValueError):
+            block_ids = np.asarray([str(value) for value in block_values], dtype=str)
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        output_path,
+        defense_xy=defense_xy,
+        offense_xy=offense_xy,
+        ball_xyz=ball_xyz,
+        defender_ids=defender_ids.astype(int),
+        offensive_ids=offensive_ids.astype(int),
+        time=time_values,
+        game_clock=game_clock_values,
+        shot_clock=shot_clock_values,
+        block_id=block_ids,
+    )
+
+    return {
+        "frames": T,
+        "defender_ids": defender_ids,
+        "offensive_ids": offensive_ids,
+        "path": output_path,
+    }
+
+
 def save_labeled_csv(_):
     # Save both outputs alongside the source data. In public-data mode,
     # *_labeled.csv is output-only; it is deliberately never read at startup.
@@ -901,6 +1068,7 @@ def save_labeled_csv(_):
         df_to_save.to_csv(output_file, index=False)
 
         annotation_files = []
+        npz_files = []
         if npz_mode_active:
             # Public-data mode remains a single possession, as defined by its NPZ filename.
             annotations = create_possession_annotations(df_stretch_labeled)
@@ -923,7 +1091,9 @@ def save_labeled_csv(_):
             for possession_idx, (defensive_team_id, possession_frames) in enumerate(possession_runs):
                 this_possession_number = possession_number_int + possession_idx
                 this_possession_id = f"{game_id}_P{this_possession_number}_E{event_int:04d}"
-                this_annotation_file = output_dir / f"my_annotations_{this_possession_id}.csv"
+                this_npz_dir = output_dir / f"{game_id}_E{event_int:04d}"
+                this_npz_dir.mkdir(parents=True, exist_ok=True)
+                this_annotation_file = this_npz_dir / f"my_annotations_{this_possession_id}.csv"
                 possession_mask = df_stretch_labeled[frame_col].isin(possession_frames)
                 possession_df = df_stretch_labeled.loc[possession_mask].copy()
                 annotations = create_possession_annotations(
@@ -936,9 +1106,27 @@ def save_labeled_csv(_):
                 # gets its own annotation file, even when some matchups are incomplete.
                 annotations.to_csv(this_annotation_file, index=False)
                 annotation_files.append(this_annotation_file)
+
+                # CSV mode: export the exact possession tracking clip in the
+                # same nine-array schema used by public-data NPZ inputs.
+                this_npz_dir = output_dir / f"{game_id}_E{event_int:04d}"
+                this_npz_file = this_npz_dir / f"{this_possession_id}.npz"
+                npz_info = create_public_format_npz_for_csv_possession(
+                    possession_df=possession_df,
+                    ordered_frame_values=possession_frames,
+                    defensive_team_id=defensive_team_id,
+                    output_path=this_npz_file,
+                    selected_event_id=event_int,
+                )
+                npz_files.append(this_npz_file)
+
                 print(
                     f"Saved possession {this_possession_id}: {len(annotations)} annotation rows "
                     f"({len(annotations) // 5} segments) to {this_annotation_file}"
+                )
+                print(
+                    f"Saved public-format tracking NPZ with {npz_info['frames']} frames "
+                    f"to {this_npz_file}"
                 )
 
             if not possession_runs:
@@ -947,9 +1135,15 @@ def save_labeled_csv(_):
                     "has exactly five defenders, all belonging to the same team."
                 )
 
-        status_text.set_text(
-            f"Saved: {output_file} | {len(annotation_files)} possession annotation file(s)"
-        )
+        if npz_mode_active:
+            status_text.set_text(
+                f"Saved: {output_file} | {len(annotation_files)} annotation file(s)"
+            )
+        else:
+            status_text.set_text(
+                f"Saved: {output_file} | {len(annotation_files)} annotation file(s) "
+                f"and {len(npz_files)} possession NPZ file(s)"
+            )
         print(
             f"Saved {len(df_to_save)} labeled rows across "
             f"{df_to_save[frame_col].nunique()} frames to {output_file}"
