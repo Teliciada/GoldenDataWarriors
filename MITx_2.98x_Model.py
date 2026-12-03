@@ -1,26 +1,25 @@
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
 import os
-import joblib
 import glob
 import re
+import joblib
+import numpy as np
+import pandas as pd
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+from functools import lru_cache
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import savgol_filter
 
 from sklearn.neural_network import MLPClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (
-    precision_score, recall_score, f1_score,
-    confusion_matrix, classification_report, roc_curve, roc_auc_score
-)
+from sklearn.metrics import confusion_matrix, roc_curve, roc_auc_score
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import KFold
-
-from functools import lru_cache
 
 
 # =============================================================
@@ -35,6 +34,7 @@ input_pattern = "event_{}_labeled.csv"
 
 MODEL_PATH = os.path.join("models", "defensive_assignment_mlp.joblib")
 RF_MODEL_PATH = os.path.join("models", "defensive_assignment_random_forest.joblib")
+ROC_PLOT_PATH = "roc_curve.pdf"
 
 LEFT_HOOP = (5.25, 25.0)
 RIGHT_HOOP = (88.75, 25.0)
@@ -43,7 +43,6 @@ COURT_SIZE_X = 94
 COURT_SIZE_Y = 50
 
 
-# Shared MLP settings for every cross-validation fold and final model.
 MLP_PARAMETERS = {
     "hidden_layer_sizes": (12, 4),
     "activation": "relu",
@@ -57,7 +56,6 @@ MLP_PARAMETERS = {
     "random_state": 17,
 }
 
-# Shared Random Forest settings for every cross-validation fold and final model.
 RF_PARAMETERS = {
     "n_estimators": 300,
     "max_features": "sqrt",
@@ -66,6 +64,7 @@ RF_PARAMETERS = {
     "n_jobs": -1,
     "random_state": 17,
 }
+
 
 # =============================================================
 # MODEL PIPELINE
@@ -102,15 +101,6 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
     """
     Split an event into possessions and create one input-data dictionary
     and a ground-truth array per possession.
-
-    Returns
-    -------
-    possessions : list of dict
-        Each dictionary contains defense_xy, offense_xy, ball_xyz,
-        defender_ids, offensive_ids, time, game_clock, shot_clock, block_id.
-
-    ground_truths : list of numpy arrays
-        Each array has shape (T, 5).
     """
     df = df.copy()
     df["is_defender"] = df["is_defender"].astype(str).str.lower().isin(["true", "1", "yes"])
@@ -146,7 +136,6 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
 
         return not previous_common.equals(current_common)
 
-    # Split frames into possession segments.
     possession_segments = []
     current_segment = [frames[0]]
 
@@ -169,8 +158,6 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
     ground_truths = []
 
     for possession_index, segment in enumerate(possession_segments):
-
-        # Keep only frames containing exactly ten players.
         valid_segment = []
 
         for frame in segment:
@@ -222,8 +209,13 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
         for t, frame in enumerate(segment):
             frame = frame.copy()
 
-            frame_defenders = frame[(frame["is_defender"]) & (frame["player_id"] != -1)].set_index("player_id")
-            frame_offense = frame[(~frame["is_defender"]) & (frame["player_id"] != -1)].set_index("player_id")
+            frame_defenders = frame[
+                (frame["is_defender"]) & (frame["player_id"] != -1)
+            ].set_index("player_id")
+
+            frame_offense = frame[
+                (~frame["is_defender"]) & (frame["player_id"] != -1)
+            ].set_index("player_id")
 
             if set(frame_defenders.index) != set(defender_ids) or set(frame_offense.index) != set(offensive_ids):
                 raise ValueError(
@@ -324,20 +316,41 @@ def predict_defender_location(offense_xy, ball_xy, hoop_xy):
 # BASELINE PREDICTIONS
 # =============================================================
 
+def normalize_cost_matrix(cost_matrix):
+    """Normalize one 5x5 cost matrix to the range [0, 1]."""
+    cost_matrix = np.asarray(cost_matrix, dtype=float)
+    normalized = np.full(cost_matrix.shape, np.nan, dtype=float)
+    finite = np.isfinite(cost_matrix)
+
+    if not finite.any():
+        return normalized
+
+    minimum = np.min(cost_matrix[finite])
+    maximum = np.max(cost_matrix[finite])
+
+    if maximum > minimum:
+        normalized[finite] = (cost_matrix[finite] - minimum) / (maximum - minimum)
+    else:
+        normalized[finite] = 0.0
+
+    return normalized
+
+
 def predict_baseline_ideal_defender_location(possession):
-    """Predict defender assignments independently for every frame."""
+    """Return Hungarian assignments and normalized ideal-location costs."""
     defense_xy = possession["defense_xy"]
     offense_xy = possession["offense_xy"]
     ball_xyz = possession["ball_xyz"]
     offensive_ids = possession["offensive_ids"]
 
     T = defense_xy.shape[0]
+    predictions = np.full((T, 5), -1, dtype=int)
+    cost_matrices = np.full((T, 5, 5), np.nan, dtype=float)
 
     if T == 0:
-        return np.empty((0, 5), dtype=int)
+        return predictions, cost_matrices
 
     hoop_xy = infer_defended_hoop(defense_xy, offense_xy)
-    prediction = np.full((T, 5), -1, dtype=int)
 
     for t in range(T):
         current_defense_xy = defense_xy[t]
@@ -347,7 +360,6 @@ def predict_baseline_ideal_defender_location(possession):
             continue
 
         current_ball_xy = ball_xyz[t, :2]
-
         if not np.isfinite(current_ball_xy).all():
             current_ball_xy = None
 
@@ -356,26 +368,27 @@ def predict_baseline_ideal_defender_location(possession):
             for offensive_player_xy in current_offense_xy
         ])
 
-        cost_matrix = np.linalg.norm(current_defense_xy[:, None, :] - predicted_xy[None, :, :], axis=2)
+        raw_cost_matrix = np.linalg.norm(
+            current_defense_xy[:, None, :] - predicted_xy[None, :, :], axis=2
+        )
 
-        defender_indices, offense_indices = linear_sum_assignment(cost_matrix)
+        cost_matrices[t] = normalize_cost_matrix(raw_cost_matrix)
 
-        for di, oi in zip(defender_indices, offense_indices):
-            prediction[t, di] = offensive_ids[oi]
+        defender_indices, offense_indices = linear_sum_assignment(raw_cost_matrix)
+        predictions[t, defender_indices] = np.asarray(offensive_ids)[offense_indices]
 
-    return prediction
+    return predictions, cost_matrices
 
 
 def predict_baseline_closest_offensive_player(possession):
-    """Assign defenders to offensive players by minimizing total distance."""
+    """Return Hungarian assignments and normalized distance costs."""
     defense_xy = possession["defense_xy"]
     offense_xy = possession["offense_xy"]
-    offense_ids = possession["offensive_ids"]
+    offensive_ids = possession["offensive_ids"]
 
-    T = defense_xy.shape[0]
-    n_defenders = defense_xy.shape[1]
-
+    T, n_defenders = defense_xy.shape[:2]
     predictions = np.full((T, n_defenders), -1, dtype=int)
+    cost_matrices = np.full((T, n_defenders, offense_xy.shape[1]), np.nan, dtype=float)
 
     for t in range(T):
         defenders = defense_xy[t]
@@ -384,13 +397,13 @@ def predict_baseline_closest_offensive_player(possession):
         if not np.isfinite(defenders).all() or not np.isfinite(offense).all():
             continue
 
-        cost_matrix = np.linalg.norm(defenders[:, None, :] - offense[None, :, :], axis=2)
+        raw_cost_matrix = np.linalg.norm(defenders[:, None, :] - offense[None, :, :], axis=2)
+        cost_matrices[t] = normalize_cost_matrix(raw_cost_matrix)
 
-        defender_indices, offense_indices = linear_sum_assignment(cost_matrix)
+        defender_indices, offense_indices = linear_sum_assignment(raw_cost_matrix)
+        predictions[t, defender_indices] = np.asarray(offensive_ids)[offense_indices]
 
-        predictions[t, defender_indices] = np.asarray(offense_ids)[offense_indices]
-
-    return predictions
+    return predictions, cost_matrices
 
 
 # =============================================================
@@ -422,26 +435,20 @@ def load_trained_rf_model():
 
 
 def predict_mlp_model(possession):
-    """Load the saved MLP model and predict assignments for a possession."""
+    """Load the saved MLP model and return predictions and costs."""
     model = load_trained_model()
     return predict_ml_model(possession, model, force_assignment=True)
 
 
 def predict_random_forest(possession):
-    """Load the saved Random Forest model and predict assignments."""
+    """Load the saved Random Forest model and return predictions and costs."""
     model = load_trained_rf_model()
     return predict_ml_model(possession, model, force_assignment=True)
 
 
 def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
-    """
-    Predict defensive assignments for every frame in a possession.
-
-    Each defender is assigned independently to the offensive player
-    with the highest predicted probability.
-    """
+    """Return Hungarian assignments and normalized probability-derived costs."""
     features = create_features(possession)
-
     trained_feature_count = getattr(model, "n_features_in_", features.shape[-1])
 
     if trained_feature_count in (11, 13, 15, 16):
@@ -449,49 +456,81 @@ def predict_ml_model(possession, model, threshold=0.5, force_assignment=False):
 
     T = features.shape[0]
     offensive_ids = possession["offensive_ids"]
-
     predictions = np.full((T, 5), -1, dtype=int)
+    cost_matrices = np.full((T, 5, 5), np.nan, dtype=float)
 
     for t in range(T):
         frame_features = features[t]
-
         probabilities = model.predict_proba(
             frame_features.reshape(-1, frame_features.shape[-1])
         )[:, 1].reshape(5, 5)
 
-        best_indices = np.argmax(probabilities, axis=1)
+        raw_cost_matrix = 1.0 - probabilities
+        cost_matrices[t] = normalize_cost_matrix(raw_cost_matrix)
 
-        for d in range(5):
-            best_offensive_index = best_indices[d]
-            best_probability = probabilities[d, best_offensive_index]
-
-            if force_assignment or best_probability >= threshold:
-                predictions[t, d] = offensive_ids[best_offensive_index]
-
-    return predictions
-
-def combine_predictions_by_voting(predictions, mlp_prediction):
-    """Use the unique top vote; fall back to MLP whenever the top vote is tied."""
-    predictions = [np.asarray(prediction) for prediction in predictions]
-    combined = np.full(mlp_prediction.shape, -1, dtype=int)
-    for index in np.ndindex(mlp_prediction.shape):
-        votes = [int(prediction[index]) for prediction in predictions if int(prediction[index]) != -1]
-        if not votes:
-            combined[index] = mlp_prediction[index]
+        if not np.isfinite(raw_cost_matrix).all():
             continue
-        values, counts = np.unique(votes, return_counts=True)
-        winners = values[counts == counts.max()]
-        combined[index] = winners[0] if len(winners) == 1 else mlp_prediction[index]
-    return combined
+
+        defender_indices, offense_indices = linear_sum_assignment(raw_cost_matrix)
+
+        for d, o in zip(defender_indices, offense_indices):
+            if force_assignment or probabilities[d, o] >= threshold:
+                predictions[t, d] = offensive_ids[o]
+
+    return predictions, cost_matrices
+
+
+def combine_predictions(cost_matrices, offensive_ids):
+    """Average normalized cost matrices and solve one-to-one assignments."""
+    cost_matrices = [np.asarray(matrix, dtype=float) for matrix in cost_matrices]
+
+    if not cost_matrices:
+        raise ValueError("At least one cost matrix is required.")
+
+    expected_shape = cost_matrices[0].shape
+
+    if len(expected_shape) != 3 or expected_shape[1:] != (5, 5):
+        raise ValueError("Cost matrices must have shape (T, 5, 5).")
+
+    if any(matrix.shape != expected_shape for matrix in cost_matrices):
+        raise ValueError("All cost-matrix arrays must have the same shape.")
+
+    T = expected_shape[0]
+    offensive_ids = np.asarray(offensive_ids)
+
+    if len(offensive_ids) != 5:
+        raise ValueError("Exactly five offensive player IDs are required.")
+
+    combined_predictions = np.full((T, 5), -1, dtype=int)
+
+    for t in range(T):
+        valid_matrices = [
+            matrix[t] for matrix in cost_matrices
+            if np.isfinite(matrix[t]).all()
+        ]
+
+        if not valid_matrices:
+            continue
+
+        combined_cost_matrix = np.mean(valid_matrices, axis=0)
+        defender_indices, offense_indices = linear_sum_assignment(combined_cost_matrix)
+        combined_predictions[t, defender_indices] = offensive_ids[offense_indices]
+
+    return combined_predictions
 
 
 def predict(possession):
-    """Vote across the two baselines, MLP, and Random Forest."""
-    prediction_ideal = predict_baseline_ideal_defender_location(possession)
-    prediction_closest = predict_baseline_closest_offensive_player(possession)
-    prediction_mlp = predict_mlp_model(possession)
-    prediction_rf = predict_random_forest(possession)
-    return combine_predictions_by_voting([prediction_ideal, prediction_closest, prediction_mlp, prediction_rf], prediction_mlp)
+    """Combine the two baselines, MLP, and Random Forest using normalized costs."""
+    _, costs_ideal = predict_baseline_ideal_defender_location(possession)
+    _, costs_closest = predict_baseline_closest_offensive_player(possession)
+    _, costs_mlp = predict_mlp_model(possession)
+    _, costs_rf = predict_random_forest(possession)
+
+    return combine_predictions(
+        [costs_ideal, costs_closest, costs_mlp, costs_rf],
+        possession["offensive_ids"]
+    )
+
 
 # =============================================================
 # FEATURE ENGINEERING
@@ -528,11 +567,6 @@ def create_spatial_features(possession):
      11: Offensive-player proximity rank to defender
      12: At least two defenders within five feet
      13: At least two defenders within one foot
-
-    Returns
-    -------
-    features : numpy array
-        Shape (T, n_defenders, n_offense, 14).
     """
     defense_xy = possession["defense_xy"]
     offense_xy = possession["offense_xy"]
@@ -545,7 +579,6 @@ def create_spatial_features(possession):
     hoop_xy = infer_defended_hoop(defense_xy, offense_xy)
 
     defended_hoop_coeff = -1.0
-
     if hoop_xy[0] == 5.25:
         defended_hoop_coeff = 1.0
 
@@ -554,7 +587,6 @@ def create_spatial_features(possession):
     for t in range(T):
         current_defense_xy = defense_xy[t]
         current_offense_xy = offense_xy[t]
-
         current_ball_xy = ball_xyz[t, :2]
 
         if not np.isfinite(current_ball_xy).all():
@@ -563,34 +595,48 @@ def create_spatial_features(possession):
         if not np.isfinite(current_defense_xy).all() or not np.isfinite(current_offense_xy).all():
             continue
 
-        # ---------------------------------------------------------
-        # 1. Original eight relative spatial features
-        # ---------------------------------------------------------
-
+        # Original eight relative spatial features.
         for d in range(n_defenders):
             for o in range(n_offense):
+                rel_dis_D_O_X = defended_hoop_coeff * (
+                    current_defense_xy[d, 0] - current_offense_xy[o, 0]
+                ) / COURT_SIZE_X
 
-                # Defender-to-offensive-player distance.
-                rel_dis_D_O_X = defended_hoop_coeff * (current_defense_xy[d, 0] - current_offense_xy[o, 0]) / COURT_SIZE_X
-                rel_dis_D_O_Y = (current_defense_xy[d, 1] - current_offense_xy[o, 1]) / COURT_SIZE_Y
+                rel_dis_D_O_Y = (
+                    current_defense_xy[d, 1] - current_offense_xy[o, 1]
+                ) / COURT_SIZE_Y
 
-                # Defender-to-ideal-location distance.
-                ideal_defender_location = predict_defender_location(current_offense_xy[o], current_ball_xy, hoop_xy)
+                ideal_defender_location = predict_defender_location(
+                    current_offense_xy[o], current_ball_xy, hoop_xy
+                )
 
-                rel_dis_D_I_X = defended_hoop_coeff * (current_defense_xy[d, 0] - ideal_defender_location[0]) / COURT_SIZE_X
-                rel_dis_D_I_Y = (current_defense_xy[d, 1] - ideal_defender_location[1]) / COURT_SIZE_Y
+                rel_dis_D_I_X = defended_hoop_coeff * (
+                    current_defense_xy[d, 0] - ideal_defender_location[0]
+                ) / COURT_SIZE_X
 
-                # Defender-to-ball distance.
+                rel_dis_D_I_Y = (
+                    current_defense_xy[d, 1] - ideal_defender_location[1]
+                ) / COURT_SIZE_Y
+
                 if current_ball_xy is not None:
-                    rel_dis_D_B_X = defended_hoop_coeff * (current_defense_xy[d, 0] - current_ball_xy[0]) / COURT_SIZE_X
-                    rel_dis_D_B_Y = (current_defense_xy[d, 1] - current_ball_xy[1]) / COURT_SIZE_Y
+                    rel_dis_D_B_X = defended_hoop_coeff * (
+                        current_defense_xy[d, 0] - current_ball_xy[0]
+                    ) / COURT_SIZE_X
+
+                    rel_dis_D_B_Y = (
+                        current_defense_xy[d, 1] - current_ball_xy[1]
+                    ) / COURT_SIZE_Y
                 else:
                     rel_dis_D_B_X = 1.0
                     rel_dis_D_B_Y = 1.0
 
-                # Defender-to-hoop distance.
-                rel_dis_D_H_X = defended_hoop_coeff * (current_defense_xy[d, 0] - hoop_xy[0]) / COURT_SIZE_X
-                rel_dis_D_H_Y = (current_defense_xy[d, 1] - hoop_xy[1]) / COURT_SIZE_Y
+                rel_dis_D_H_X = defended_hoop_coeff * (
+                    current_defense_xy[d, 0] - hoop_xy[0]
+                ) / COURT_SIZE_X
+
+                rel_dis_D_H_Y = (
+                    current_defense_xy[d, 1] - hoop_xy[1]
+                ) / COURT_SIZE_Y
 
                 features[t, d, o, 0] = rel_dis_D_O_X
                 features[t, d, o, 1] = rel_dis_D_O_Y
@@ -601,44 +647,33 @@ def create_spatial_features(possession):
                 features[t, d, o, 6] = rel_dis_D_H_X
                 features[t, d, o, 7] = rel_dis_D_H_Y
 
-        # ---------------------------------------------------------
-        # 2. Euclidean distances
-        # ---------------------------------------------------------
-
+        # Euclidean distances.
         x_distance = features[t, :, :, 0] * COURT_SIZE_X
         y_distance = features[t, :, :, 1] * COURT_SIZE_Y
-
         distances = np.hypot(x_distance, y_distance)
 
         ideal_x = features[t, :, :, 2] * COURT_SIZE_X
         ideal_y = features[t, :, :, 3] * COURT_SIZE_Y
-
         ideal_distances = np.hypot(ideal_x, ideal_y)
 
         features[t, :, :, 8] = distances
         features[t, :, :, 9] = ideal_distances
 
-        # ---------------------------------------------------------
-        # 3. Proximity ranks and defender density
-        # ---------------------------------------------------------
-
+        # Proximity ranks and defender density.
         for o in range(n_offense):
             defender_distances = distances[:, o]
 
             for d in range(n_defenders):
                 distance = defender_distances[d]
 
-                # Rank of defender among defenders relative to this offensive player.
                 if np.isfinite(distance):
                     features[t, d, o, 10] = 1 + np.sum(defender_distances < distance)
 
-                # Rank of offensive player among offensive players relative to this defender.
                 offensive_distances = distances[d, :]
 
                 if np.isfinite(distance):
                     features[t, d, o, 11] = 1 + np.sum(offensive_distances < distance)
 
-            # Defender density around the offensive player.
             if np.isfinite(defender_distances).all():
                 within_five_feet = np.sum(defender_distances <= 5)
                 within_one_foot = np.sum(defender_distances <= 1)
@@ -687,14 +722,12 @@ def create_temporal_features(possession):
 
                 vx = savgol_filter(x, win, 2, deriv=1, delta=dt, mode="interp")
                 vy = savgol_filter(y, win, 2, deriv=1, delta=dt, mode="interp")
-
                 ax = savgol_filter(x, win, 2, deriv=2, delta=dt, mode="interp")
                 ay = savgol_filter(y, win, 2, deriv=2, delta=dt, mode="interp")
 
             elif T == 2:
                 vx = np.gradient(x, dt)
                 vy = np.gradient(y, dt)
-
                 ax = np.gradient(vx, dt)
                 ay = np.gradient(vy, dt)
 
@@ -706,7 +739,6 @@ def create_temporal_features(possession):
 
             velocity[:, p, 0] = vx
             velocity[:, p, 1] = vy
-
             acceleration[:, p, 0] = ax
             acceleration[:, p, 1] = ay
 
@@ -714,7 +746,6 @@ def create_temporal_features(possession):
 
     def normalized_fixed_lag_correlation(x, y, timestep):
         half_window = window_frames // 2
-
         start = max(0, timestep - half_window)
         end = min(T, timestep + (window_frames - half_window))
 
@@ -733,7 +764,6 @@ def create_temporal_features(possession):
             return 0.0
 
         numerator = np.sum(x_segment * y_segment)
-
         denominator = np.linalg.norm(x_segment) * np.linalg.norm(y_segment)
 
         if not np.isfinite(denominator) or denominator <= 0:
@@ -756,7 +786,6 @@ def create_temporal_features(possession):
                 )
 
     time = possession["time"]
-
     time_min = np.min(time)
     time_max = np.max(time)
 
@@ -854,7 +883,6 @@ if __name__ == "__main__":
         df = pd.read_csv(file_path)
 
         event_data[event] = df
-
         print(f"Event {event}: {len(df)} rows, {df['game_clock'].nunique()} frames")
 
     if not event_data:
@@ -864,18 +892,21 @@ if __name__ == "__main__":
     ground_truth_data = []
 
     for event, df in event_data.items():
-        possessions, ground_truths = create_possession_input_and_label_data(df, event=event, gap_threshold=0.12)
+        possessions, ground_truths = create_possession_input_and_label_data(
+            df, event=event, gap_threshold=0.12
+        )
 
         discarded_possessions = 0
 
         for possession, ground_truth in zip(possessions, ground_truths):
             if trim_possessions_to_fully_assigned:
-                possession_to_add, ground_truth_to_add = trim_possession_to_fully_assigned(possession, ground_truth)
+                possession_to_add, ground_truth_to_add = trim_possession_to_fully_assigned(
+                    possession, ground_truth
+                )
 
                 if possession_to_add is None:
                     discarded_possessions += 1
                     continue
-
             else:
                 possession_to_add = possession
                 ground_truth_to_add = ground_truth
@@ -943,14 +974,11 @@ if __name__ == "__main__":
 
                     if len(offensive_player_indices) == 1:
                         labels[t, d, offensive_player_indices[0]] = 1
-
                     elif len(offensive_player_indices) > 1:
                         raise ValueError(
                             f"Duplicate offensive player ID {guarded_player_id} in possession {i}"
                         )
 
-            # Filter individual defender/frame samples.
-            # Each retained defender contributes five candidate matchups.
             if skip_unknown_match_ups:
                 valid_defenders = get_valid_defender_mask(ground_truth)
                 features = features[valid_defenders]
@@ -968,7 +996,7 @@ if __name__ == "__main__":
         if len(Y) == 0:
             raise ValueError(
                 "No valid defender matchups remain after filtering. "
-                "Check skip_unkown_match_ups and the ground-truth labels."
+                "Check skip_unknown_match_ups and the ground-truth labels."
             )
 
         return X, Y
@@ -978,8 +1006,6 @@ if __name__ == "__main__":
     # ---------------------------------------------------------
 
     threshold = 0.5
-    thresholds = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
-
     kfold = KFold(n_splits=n_splits, shuffle=True, random_state=17)
 
     all_y_true_binary = []
@@ -995,6 +1021,7 @@ if __name__ == "__main__":
 
     correct_predictions_rf = 0
     total_predictions_rf = 0
+
     correct_predictions_combined = 0
     total_predictions_combined = 0
 
@@ -1004,15 +1031,11 @@ if __name__ == "__main__":
     correct_predictions_closest = 0
     total_predictions_closest = 0
 
-    threshold_results = {
-        value: {"y_true": [], "y_pred": []}
-        for value in thresholds
-    }
-
     possession_indices = np.arange(len(possession_data))
 
-    for fold, (train_indices, test_indices) in enumerate(kfold.split(possession_indices), start=1):
-
+    for fold, (train_indices, test_indices) in enumerate(
+        kfold.split(possession_indices), start=1
+    ):
         print(f"{'=' * 20} Fold {fold}/{n_splits} {'=' * 20}")
         print("Training possessions:", len(train_indices))
         print("Test possessions:", len(test_indices))
@@ -1039,6 +1062,7 @@ if __name__ == "__main__":
         fold_correct_ml = 0
         fold_correct_rf = 0
         fold_total_rf = 0
+
         fold_correct_combined = 0
         fold_total_combined = 0
         fold_total_ml = 0
@@ -1057,11 +1081,6 @@ if __name__ == "__main__":
         fold_y_score_rf = []
         fold_y_pred_combined = []
 
-        fold_threshold_data = {
-            value: {"y_true": [], "y_pred": []}
-            for value in thresholds
-        }
-
         for i in test_indices:
             possession = possession_data[i]
             ground_truth = ground_truth_data[i]
@@ -1069,11 +1088,21 @@ if __name__ == "__main__":
             evaluation_mask = get_valid_defender_mask(ground_truth)
             n_valid_defenders = int(np.sum(evaluation_mask))
 
-            predictions = predict_ml_model(possession, model, threshold=threshold, force_assignment=True)
-            predictions_rf = predict_ml_model(possession, rf_model, threshold=threshold, force_assignment=True)
-            prediction_ideal = predict_baseline_ideal_defender_location(possession)
-            prediction_closest = predict_baseline_closest_offensive_player(possession)
-            predictions_combined = combine_predictions_by_voting([prediction_ideal, prediction_closest, predictions, predictions_rf], predictions)
+            predictions, costs_mlp = predict_ml_model(
+                possession, model, threshold=threshold, force_assignment=True
+            )
+
+            predictions_rf, costs_rf = predict_ml_model(
+                possession, rf_model, threshold=threshold, force_assignment=True
+            )
+
+            prediction_ideal, costs_ideal = predict_baseline_ideal_defender_location(possession)
+            prediction_closest, costs_closest = predict_baseline_closest_offensive_player(possession)
+
+            predictions_combined = combine_predictions(
+                [costs_ideal, costs_closest, costs_mlp, costs_rf],
+                possession["offensive_ids"]
+            )
 
             correct_ml = np.sum((predictions == ground_truth)[evaluation_mask])
             correct_rf = np.sum((predictions_rf == ground_truth)[evaluation_mask])
@@ -1084,13 +1113,16 @@ if __name__ == "__main__":
 
             correct_predictions_rf += correct_rf
             total_predictions_rf += n_valid_defenders
+
             correct_predictions_combined += correct_combined
             total_predictions_combined += n_valid_defenders
 
             fold_correct_ml += correct_ml
             fold_total_ml += n_valid_defenders
+
             fold_correct_rf += correct_rf
             fold_total_rf += n_valid_defenders
+
             fold_correct_combined += correct_combined
             fold_total_combined += n_valid_defenders
 
@@ -1133,24 +1165,30 @@ if __name__ == "__main__":
 
             y_pred_rf_binary = np.zeros((T, 5, 5), dtype=int)
             y_pred_combined_binary = np.zeros((T, 5, 5), dtype=int)
+
             for t in range(T):
                 for d in range(5):
                     predicted_player_id = predictions_rf[t, d]
+
                     if predicted_player_id in offensive_id_to_index:
                         y_pred_rf_binary[t, d, offensive_id_to_index[predicted_player_id]] = 1
+
                     combined_player_id = predictions_combined[t, d]
+
                     if combined_player_id in offensive_id_to_index:
                         y_pred_combined_binary[t, d, offensive_id_to_index[combined_player_id]] = 1
 
-            # Keep only valid defenders.
+            # Retain only valid defenders for evaluation.
             fold_y_true.append(y_true_binary[evaluation_mask].reshape(-1))
             fold_y_pred.append(y_pred_binary[evaluation_mask].reshape(-1))
             fold_y_pred_rf.append(y_pred_rf_binary[evaluation_mask].reshape(-1))
             fold_y_pred_combined.append(y_pred_combined_binary[evaluation_mask].reshape(-1))
 
-            # Out-of-fold probabilities for ROC/AUC for both learned models.
+            # Independent out-of-fold matchup probabilities for ROC/AUC.
+            # These are calculated BEFORE Hungarian one-to-one assignment.
             features = create_features(possession)
             features[~np.isfinite(features)] = np.nan
+
             frame_features = features.reshape(T, 25, features.shape[-1])
             flat_frame_features = frame_features.reshape(-1, frame_features.shape[-1])
 
@@ -1160,24 +1198,10 @@ if __name__ == "__main__":
             fold_y_score.append(matchup_probabilities[evaluation_mask].reshape(-1))
             fold_y_score_rf.append(matchup_probabilities_rf[evaluation_mask].reshape(-1))
 
-            for threshold_value in thresholds:
-                threshold_predictions = predict_ml_model(possession, model, threshold=threshold_value)
-
-                y_threshold_pred = np.zeros((T, 5, 5), dtype=int)
-
-                for t in range(T):
-                    for d in range(5):
-                        predicted_player_id = threshold_predictions[t, d]
-
-                        if predicted_player_id in offensive_id_to_index:
-                            y_threshold_pred[t, d, offensive_id_to_index[predicted_player_id]] = 1
-
-                fold_threshold_data[threshold_value]["y_true"].append(y_true_binary[evaluation_mask].reshape(-1))
-                fold_threshold_data[threshold_value]["y_pred"].append(y_threshold_pred[evaluation_mask].reshape(-1))
-
         fold_y_true = np.concatenate(fold_y_true)
         fold_y_pred = np.concatenate(fold_y_pred)
         fold_y_score = np.concatenate(fold_y_score)
+
         fold_y_pred_rf = np.concatenate(fold_y_pred_rf)
         fold_y_score_rf = np.concatenate(fold_y_score_rf)
         fold_y_pred_combined = np.concatenate(fold_y_pred_combined)
@@ -1185,13 +1209,10 @@ if __name__ == "__main__":
         all_y_true_binary.append(fold_y_true)
         all_y_pred_binary.append(fold_y_pred)
         all_y_score_binary.append(fold_y_score)
+
         all_y_pred_rf_binary.append(fold_y_pred_rf)
         all_y_score_rf_binary.append(fold_y_score_rf)
         all_y_pred_combined_binary.append(fold_y_pred_combined)
-
-        for threshold_value in thresholds:
-            threshold_results[threshold_value]["y_true"].extend(fold_threshold_data[threshold_value]["y_true"])
-            threshold_results[threshold_value]["y_pred"].extend(fold_threshold_data[threshold_value]["y_pred"])
 
         print("Fold frame-weighted accuracy:")
         print("Ideal defender location accuracy:", fold_correct_ideal / fold_total_ideal if fold_total_ideal else np.nan)
@@ -1199,16 +1220,6 @@ if __name__ == "__main__":
         print("MLP model accuracy:", fold_correct_ml / fold_total_ml if fold_total_ml else np.nan)
         print("Random Forest accuracy:", fold_correct_rf / fold_total_rf if fold_total_rf else np.nan)
         print("Combined model accuracy:", fold_correct_combined / fold_total_combined if fold_total_combined else np.nan)
-
-        print("MLP fold precision:", precision_score(fold_y_true, fold_y_pred, zero_division=0))
-        print("MLP fold recall:", recall_score(fold_y_true, fold_y_pred, zero_division=0))
-        print("MLP fold F1:", f1_score(fold_y_true, fold_y_pred, zero_division=0))
-        print("RF fold precision:", precision_score(fold_y_true, fold_y_pred_rf, zero_division=0))
-        print("RF fold recall:", recall_score(fold_y_true, fold_y_pred_rf, zero_division=0))
-        print("RF fold F1:", f1_score(fold_y_true, fold_y_pred_rf, zero_division=0))
-        print("Combined fold precision:", precision_score(fold_y_true, fold_y_pred_combined, zero_division=0))
-        print("Combined fold recall:", recall_score(fold_y_true, fold_y_pred_combined, zero_division=0))
-        print("Combined fold F1:", f1_score(fold_y_true, fold_y_pred_combined, zero_division=0))
 
     # ---------------------------------------------------------
     # 4. Overall cross-validation results
@@ -1223,7 +1234,6 @@ if __name__ == "__main__":
     Y_pred_combined_assignments = np.concatenate(all_y_pred_combined_binary)
 
     print("=" * 20 + " Overall 5-fold CV results " + "=" * 20)
-
     print("Overall frame-weighted accuracy:")
 
     print("Ideal defender location baseline:", correct_predictions_ideal / total_predictions_ideal)
@@ -1232,34 +1242,14 @@ if __name__ == "__main__":
     print("Random Forest:", correct_predictions_rf / total_predictions_rf)
     print("Combined model:", correct_predictions_combined / total_predictions_combined)
 
-    print("Pooled constrained assignment metrics – MLP:")
-    print("Precision:", precision_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
-    print("Recall:", recall_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
-    print("F1 score:", f1_score(Y_true_assignments, Y_pred_assignments, zero_division=0))
-
-    print("Pooled constrained assignment metrics – Random Forest:")
-    print("Precision:", precision_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
-    print("Recall:", recall_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
-    print("F1 score:", f1_score(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
-
-    print("Pooled constrained assignment metrics – Combined model:")
-    print("Precision:", precision_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
-    print("Recall:", recall_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
-    print("F1 score:", f1_score(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
-
     print("MLP confusion matrix:")
     print(confusion_matrix(Y_true_assignments, Y_pred_assignments))
+
     print("Random Forest confusion matrix:")
     print(confusion_matrix(Y_true_assignments, Y_pred_rf_assignments))
+
     print("Combined model confusion matrix:")
     print(confusion_matrix(Y_true_assignments, Y_pred_combined_assignments))
-
-    print("MLP classification report:")
-    print(classification_report(Y_true_assignments, Y_pred_assignments, zero_division=0))
-    print("Random Forest classification report:")
-    print(classification_report(Y_true_assignments, Y_pred_rf_assignments, zero_division=0))
-    print("Combined model classification report:")
-    print(classification_report(Y_true_assignments, Y_pred_combined_assignments, zero_division=0))
 
     # ---------------------------------------------------------
     # 5. ROC curve and AUC using pooled out-of-fold probabilities
@@ -1271,14 +1261,16 @@ if __name__ == "__main__":
     if len(np.unique(Y_true_assignments)) < 2:
         raise ValueError("ROC/AUC evaluation requires both positive and negative labels.")
 
-    false_positive_rate, true_positive_rate, roc_thresholds = roc_curve(
+    false_positive_rate, true_positive_rate, _ = roc_curve(
         Y_true_assignments, Y_score_assignments
     )
+
     auc_value = roc_auc_score(Y_true_assignments, Y_score_assignments)
 
-    rf_false_positive_rate, rf_true_positive_rate, rf_roc_thresholds = roc_curve(
+    rf_false_positive_rate, rf_true_positive_rate, _ = roc_curve(
         Y_true_assignments, Y_score_rf_assignments
     )
+
     rf_auc_value = roc_auc_score(Y_true_assignments, Y_score_rf_assignments)
 
     print(f"MLP out-of-fold ROC AUC: {auc_value:.4f}")
@@ -1291,6 +1283,7 @@ if __name__ == "__main__":
         true_positive_rate,
         label=f"MLP ROC curve (AUC = {auc_value:.4f})"
     )
+
     plt.plot(
         rf_false_positive_rate,
         rf_true_positive_rate,
@@ -1302,40 +1295,22 @@ if __name__ == "__main__":
     plt.xlabel("False Positive Rate")
     plt.ylabel("True Positive Rate")
     plt.title("ROC Curve – Five-Fold Cross-Validation")
-
     plt.legend(loc="lower right")
     plt.grid(alpha=0.3)
     plt.tight_layout()
-    plt.show()
+
+    plt.savefig(ROC_PLOT_PATH, format="pdf", bbox_inches="tight")
+    plt.close()
+
+    print(f"ROC curve saved to: {ROC_PLOT_PATH}")
 
     # ---------------------------------------------------------
-    # 6. Explore probability thresholds across held-out folds
+    # 6. Optional hyperparameter optimization
     # ---------------------------------------------------------
 
-    print("Threshold evaluation across all held-out folds:")
-
-    for threshold_value in thresholds:
-        y_true = np.concatenate(threshold_results[threshold_value]["y_true"])
-        y_pred = np.concatenate(threshold_results[threshold_value]["y_pred"])
-
-        precision = precision_score(y_true, y_pred, zero_division=0)
-        recall = recall_score(y_true, y_pred, zero_division=0)
-        f1 = f1_score(y_true, y_pred, zero_division=0)
-
-        print(
-            f"Threshold: {threshold_value:.2f} | "
-            f"Precision: {precision:.4f} | "
-            f"Recall: {recall:.4f} | F1: {f1:.4f}"
-        )
-
-    # ---------------------------------------------------------
-    # 7. Optional hyperparameter optimization
-    # ---------------------------------------------------------
     if hyperparameter_optimization:
-
         print("\n" + "=" * 20 + " Hyperparameter optimization " + "=" * 20)
 
-        # Candidate hyperparameters.
         parameter_grid = {
             "hidden_layer_sizes": [(6, 2), (8, 2), (9, 3), (10, 3), (12, 4)],
             "alpha": [0.005, 0.01, 0.015],
@@ -1356,7 +1331,6 @@ if __name__ == "__main__":
         for candidate_index, candidate_parameters in enumerate(
             parameter_combinations, start=1
         ):
-
             print("\n" + "=" * 20)
             print(
                 f"Candidate {candidate_index}/{len(parameter_combinations)}: "
@@ -1367,22 +1341,15 @@ if __name__ == "__main__":
             candidate_correct = 0
             candidate_total = 0
 
-            candidate_y_true = []
-            candidate_y_pred = []
-
-            # Same five-fold splits as regular evaluation.
             for fold, (train_indices, test_indices) in enumerate(
                 kfold.split(possession_indices), start=1
             ):
-
                 print(f"\nFold {fold}/{n_splits}")
 
                 X_train, Y_train = prepare_samples(train_indices)
 
                 if len(np.unique(Y_train)) < 2:
-                    raise ValueError(
-                        f"Fold {fold} contains only one training class."
-                    )
+                    raise ValueError(f"Fold {fold} contains only one training class.")
 
                 current_parameters = MLP_PARAMETERS.copy()
                 current_parameters.update(candidate_parameters)
@@ -1393,177 +1360,48 @@ if __name__ == "__main__":
                 fold_correct = 0
                 fold_total = 0
 
-                fold_y_true = []
-                fold_y_pred = []
-
                 for i in test_indices:
-
                     possession = possession_data[i]
                     ground_truth = ground_truth_data[i]
 
-                    T = ground_truth.shape[0]
-                    offensive_ids = possession["offensive_ids"]
-
                     evaluation_mask = get_valid_defender_mask(ground_truth)
 
-                    # -------------------------------------------------
-                    # 1. Frame-weighted assignment accuracy
-                    # -------------------------------------------------
-
-                    predictions = predict_ml_model(
-                        possession,
-                        model,
-                        threshold=threshold,
-                        force_assignment=True
+                    predictions, _ = predict_ml_model(
+                        possession, model, threshold=threshold, force_assignment=True
                     )
 
-                    correct = np.sum(
-                        (predictions == ground_truth)[evaluation_mask]
-                    )
-
+                    correct = np.sum((predictions == ground_truth)[evaluation_mask])
                     total = int(np.sum(evaluation_mask))
 
                     fold_correct += correct
                     fold_total += total
 
-                    # -------------------------------------------------
-                    # 2. Binary assignment predictions
-                    # -------------------------------------------------
-
-                    offensive_id_to_index = {
-                        player_id: j
-                        for j, player_id in enumerate(offensive_ids)
-                    }
-
-                    y_true_binary = np.zeros((T, 5, 5), dtype=int)
-                    y_pred_binary = np.zeros((T, 5, 5), dtype=int)
-
-                    for t in range(T):
-                        for d in range(5):
-
-                            true_player_id = ground_truth[t, d]
-
-                            if true_player_id in offensive_id_to_index:
-                                y_true_binary[
-                                    t, d,
-                                    offensive_id_to_index[true_player_id]
-                                ] = 1
-
-                            predicted_player_id = predictions[t, d]
-
-                            if predicted_player_id in offensive_id_to_index:
-                                y_pred_binary[
-                                    t, d,
-                                    offensive_id_to_index[predicted_player_id]
-                                ] = 1
-
-                    fold_y_true.append(
-                        y_true_binary[evaluation_mask].reshape(-1)
-                    )
-
-                    fold_y_pred.append(
-                        y_pred_binary[evaluation_mask].reshape(-1)
-                    )
-
-                # -----------------------------------------------------
-                # End of fold evaluation
-                # -----------------------------------------------------
-
-                fold_y_true = np.concatenate(fold_y_true)
-                fold_y_pred = np.concatenate(fold_y_pred)
-
-                candidate_y_true.append(fold_y_true)
-                candidate_y_pred.append(fold_y_pred)
-
                 candidate_correct += fold_correct
                 candidate_total += fold_total
 
-                fold_precision = precision_score(
-                    fold_y_true,
-                    fold_y_pred,
-                    zero_division=0
-                )
-
-                fold_recall = recall_score(
-                    fold_y_true,
-                    fold_y_pred,
-                    zero_division=0
-                )
-
-                fold_f1 = f1_score(
-                    fold_y_true,
-                    fold_y_pred,
-                    zero_division=0
-                )
-
-                fold_accuracy = (
-                    fold_correct / fold_total
-                    if fold_total else np.nan
-                )
-
+                fold_accuracy = fold_correct / fold_total if fold_total else np.nan
                 print(f"Frame-weighted accuracy: {fold_accuracy:.4f}")
-                #print(f"Precision: {fold_precision:.4f}")
-                #print(f"Recall: {fold_recall:.4f}")
-                #print(f"F1 score: {fold_f1:.4f}")
 
-            # ---------------------------------------------------------
-            # 3. Overall pooled five-fold evaluation
-            # ---------------------------------------------------------
-
-            Y_true = np.concatenate(candidate_y_true)
-            Y_pred = np.concatenate(candidate_y_pred)
-
-            accuracy = (
-                candidate_correct / candidate_total
-                if candidate_total else np.nan
-            )
-
-            precision = precision_score(
-                Y_true, Y_pred, zero_division=0
-            )
-
-            recall = recall_score(
-                Y_true, Y_pred, zero_division=0
-            )
-
-            f1 = f1_score(
-                Y_true, Y_pred, zero_division=0
-            )
+            accuracy = candidate_correct / candidate_total if candidate_total else np.nan
 
             print("\nPooled five-fold results:")
             print(f"Frame-weighted accuracy: {accuracy:.4f}")
-            #print(f"Precision: {precision:.4f}")
-            #print(f"Recall: {recall:.4f}")
-            #print(f"F1 score: {f1:.4f}")
 
             optimization_results.append({
                 "parameters": candidate_parameters,
-                "accuracy": accuracy,
-                "precision": precision,
-                "recall": recall,
-                "f1": f1
+                "accuracy": accuracy
             })
-
-        # ---------------------------------------------------------
-        # 4. Display comparison of all hyperparameter combinations
-        # ---------------------------------------------------------
 
         print("\n" + "=" * 20 + " Optimization summary " + "=" * 20)
 
         for result in optimization_results:
-
             print("\nParameters:", result["parameters"])
-            print(f"Accuracy:  {result['accuracy']:.4f}")
-            #print(f"Precision: {result['precision']:.4f}")
-            #print(f"Recall:    {result['recall']:.4f}")
-            #print(f"F1 score:  {result['f1']:.4f}")
-
+            print(f"Accuracy: {result['accuracy']:.4f}")
 
     # ---------------------------------------------------------
-    # 8. Train final models on all available data and save them
+    # 7. Train final models on all available data and save them
     # ---------------------------------------------------------
-    # This runs after cross-validation and also when optional
-    # hyperparameter optimization is enabled.
+
     X_train, Y_train = prepare_samples(possession_indices)
 
     print("\nTraining final models on all data")
@@ -1591,5 +1429,3 @@ if __name__ == "__main__":
 
     print(f"Final MLP model saved to: {MODEL_PATH}")
     print(f"Final Random Forest model saved to: {RF_MODEL_PATH}")
-
-
