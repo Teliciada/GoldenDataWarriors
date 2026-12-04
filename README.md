@@ -41,8 +41,7 @@ Use this mode when your tracking data is stored in CSV files.
 2. Set `npz_mode_active = False`.
 3. Configure the following parameters:
    - `traj_filepath`: Path to the tracking data CSV file.
-   - `event`: Event or game identifier.
-   - `possession_number`: Possession to annotate.
+   - `event`: Event identifier.
    - `team_map`: Mapping used to identify the teams.
 4. Run the tool:
 
