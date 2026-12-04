@@ -12,7 +12,7 @@ from pathlib import Path
 # 1. Load and prepare tracking data
 # ============================================================
 
-npz_mode_active = True # when false, then CSV mode is active
+npz_mode_active = False # when false, then CSV mode is active
 public_data_filepath = "public_data/0021500001_P1_E0002.npz"
 
 # Used only in CSV mode.
