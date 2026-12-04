@@ -33,22 +33,7 @@ The model requires labeled tracking data to learn which offensive player each de
 
 The annotation tool supports two input formats: NPZ and CSV.
 
-**Option A: NPZ mode**
-
-Use this mode when your tracking data is stored in an NPZ file.
-
-1. Open `MITx_2.98x_Label_Tool.py`.
-2. Set `npz_mode_active = True`.
-3. Set `public_data_filepath` to the path of the NPZ file you want to annotate.
-4. Run the tool:
-
-   ```bash
-   python MITx_2.98x_Label_Tool.py
-   ```
-
-In NPZ mode, the tool loads defender and offensive player IDs directly from the NPZ data. The defensive and offensive roles are already defined, so you do not need to assign team roles manually.
-
-**Option B: CSV mode**
+**Option A: CSV mode**
 
 Use this mode when your tracking data is stored in CSV files.
 
@@ -66,6 +51,21 @@ Use this mode when your tracking data is stored in CSV files.
    ```
 
 In CSV mode, you must identify which team is defending and which team is attacking using the team selection controls in the graphical interface. Use **Team: Defenders** and **Team: Offense** to assign the respective roles.
+
+**Option B: NPZ mode**
+
+Use this mode when your tracking data is stored in an NPZ file.
+
+1. Open `MITx_2.98x_Label_Tool.py`.
+2. Set `npz_mode_active = True`.
+3. Set `public_data_filepath` to the path of the NPZ file you want to annotate.
+4. Run the tool:
+
+   ```bash
+   python MITx_2.98x_Label_Tool.py
+   ```
+
+In NPZ mode, the tool loads defender and offensive player IDs directly from the NPZ data. The defensive and offensive roles are already defined, so you do not need to assign team roles manually.
 
 ### 2.2 Assign defensive matchups
 
