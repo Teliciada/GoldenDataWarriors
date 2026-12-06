@@ -54,7 +54,6 @@ RIGHT_HOOP = (88.75, 25.0)
 COURT_SIZE_X = 94
 COURT_SIZE_Y = 50
 
-
 MLP_PARAMETERS = {
     "hidden_layer_sizes": (12, 4),
     "activation": "relu",
@@ -69,11 +68,16 @@ MLP_PARAMETERS = {
 }
 
 RF_PARAMETERS = {
-    "n_estimators": 300,
+    "n_estimators": 500,
     "max_features": "sqrt",
-    "min_samples_leaf": 2,
+    "max_depth": None, #10,
+    "min_samples_split": 5,
+    "min_samples_leaf": 4, #2,
+    "criterion": "gini",
     "class_weight": "balanced_subsample",
-    "n_jobs": 1,
+    "bootstrap": True,
+    "max_samples": 0.9,
+    "n_jobs": -1,
     "random_state": 17,
 }
 
