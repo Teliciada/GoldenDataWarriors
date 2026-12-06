@@ -1,12 +1,8 @@
-from pathlib import Path
-import json
-
-import joblib
 import numpy as np
 
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import savgol_filter
-
+from itertools import permutations
 
 LEFT_HOOP = (5.25, 25.0)
 RIGHT_HOOP = (88.75, 25.0)
@@ -399,3 +395,176 @@ def combine_predictions(cost_matrices, offensive_ids):
         combined_predictions[t, defender_indices] = offensive_ids[offense_indices]
 
     return combined_predictions
+
+
+def combine_predictions_temporal(cost_matrices, tracking, config):
+    cost_matrices = [
+        np.asarray(matrix, dtype=float)
+        for matrix in cost_matrices
+    ]
+
+    if not cost_matrices:
+        raise ValueError("At least one cost matrix is required.")
+
+    expected_shape = cost_matrices[0].shape
+
+    if len(expected_shape) != 3 or expected_shape[1:] != (5, 5):
+        raise ValueError("Cost matrices must have shape (T, 5, 5).")
+
+    if any(matrix.shape != expected_shape for matrix in cost_matrices):
+        raise ValueError("All cost-matrix arrays must have the same shape.")
+
+    T = expected_shape[0]
+
+    offensive_ids = np.asarray(tracking["offensive_ids"])
+    times = np.asarray(tracking["time"], dtype=float)
+    blocks = np.asarray(tracking["block_id"])
+
+    if len(offensive_ids) != 5:
+        raise ValueError("Exactly five offensive IDs are required.")
+
+    if len(times) != T or len(blocks) != T:
+        raise ValueError("Tracking arrays have inconsistent lengths.")
+
+    switch_penalty = float(config["switch_penalty_feet_seconds"])
+    minimum_duration = float(config["minimum_assignment_seconds"])
+
+    states = np.asarray(
+        list(permutations(range(5))),
+        dtype=int
+    )
+
+    n_states = len(states)
+
+    changes = (states[:, None, :] != states[None, :, :]).sum(axis=2)
+
+    switching_cost = switch_penalty * changes
+
+    predictions = np.full((T, 5), -1, dtype=int)
+
+    # Combine the prediction sources.
+    combined_costs = np.full((T, 5, 5), np.nan)
+
+    for t in range(T):
+        valid = [
+            matrix[t]
+            for matrix in cost_matrices
+            if np.isfinite(matrix[t]).all()
+        ]
+
+        if valid:
+            combined_costs[t] = np.mean(valid, axis=0)
+
+    # Process each independent block.
+    for block in np.unique(blocks):
+
+        block_ids = np.flatnonzero(blocks == block)
+
+        if len(block_ids) == 0:
+            continue
+
+        block_times = times[block_ids]
+
+        valid = np.isfinite(combined_costs[block_ids]).all(axis=(1, 2))
+
+        valid_positions = np.flatnonzero(valid)
+
+        if len(valid_positions) == 0:
+            continue
+
+        # Do not bridge invalid frames.
+        segments = np.split(valid_positions,np.flatnonzero(np.diff(valid_positions) > 1) + 1)
+
+        for segment in segments:
+
+            if len(segment) == 0:
+                continue
+
+            ids = block_ids[segment]
+            t = times[ids]
+
+            segment_costs = combined_costs[ids]
+
+            # Calculate frame durations.
+            if len(t) > 1:
+                differences = np.diff(t)
+                positive_differences = differences[differences > 0]
+
+                default_dt = (
+                    np.median(positive_differences)
+                    if len(positive_differences)
+                    else 0.04
+                )
+            else:
+                default_dt = 0.04
+
+            dt = np.r_[default_dt, np.diff(t)]
+
+            if np.any(dt <= 0):
+                raise ValueError(
+                    "Tracking times must be strictly increasing "
+                    "within each block."
+                )
+
+            # Calculate assignment costs for all 120 states.
+            emissions = np.empty((len(ids), n_states), dtype=float)
+
+            for i in range(len(ids)):
+                emissions[i] = segment_costs[i][np.arange(5)[None, :], states].sum(axis=1)
+
+            # Forward dynamic programming.
+            costs = emissions[0] * dt[0]
+
+            history = []
+
+            for i in range(1, len(ids)):
+
+                candidates = costs[:, None] + switching_cost
+
+                previous = np.argmin(candidates, axis=0)
+
+                costs = (candidates[previous, np.arange(n_states)] + emissions[i] * dt[i])
+
+                history.append(previous)
+
+            # Backtracking.
+            selected_states = np.empty(len(ids), dtype=int)
+
+            selected_states[-1] = np.argmin(costs)
+
+            for i in range(len(history) - 1, -1, -1):
+                selected_states[i] = history[i][selected_states[i + 1]]
+
+            # Remove brief whole-assignment runs.
+            for _ in range(len(selected_states)):
+
+                edges = np.r_[0, np.flatnonzero(np.diff(selected_states) != 0) + 1, len(selected_states)]
+
+                changed = False
+
+                for j in range(len(edges) - 2):
+
+                    a, b = edges[j:j + 2]
+
+                    duration = t[b] - t[a]
+
+                    if duration < minimum_duration:
+
+                        if a > 0:
+                            replacement = selected_states[a - 1]
+                        else:
+                            replacement = selected_states[b]
+
+                        selected_states[a:b] = replacement
+
+                        changed = True
+                        break
+
+                if not changed:
+                    break
+
+            # Convert states into offensive player IDs.
+            predictions[ids] = offensive_ids[states[selected_states]]
+
+    return predictions
+

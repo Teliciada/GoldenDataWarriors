@@ -12,7 +12,7 @@ from assignment_core import (
     predict_baseline_ideal_defender_location,
     predict_baseline_closest_offensive_player,
     predict_ml_model,
-    combine_predictions,
+    combine_predictions_temporal,
 )
 
 
@@ -35,13 +35,16 @@ class Model:
         self.rf_model = joblib.load(rf_path)
 
     def predict(self, tracking):
-        """Return one offensive-player ID per defender and frame."""
         _, costs_ideal = predict_baseline_ideal_defender_location(tracking)
+
         _, costs_closest = predict_baseline_closest_offensive_player(tracking)
+
         _, costs_mlp = predict_ml_model(tracking, self.mlp_model)
+
         _, costs_rf = predict_ml_model(tracking, self.rf_model)
 
-        return combine_predictions(
+        return combine_predictions_temporal(
             [costs_ideal, costs_closest, costs_mlp, costs_rf],
-            tracking["offensive_ids"],
+            tracking,
+            self.config,
         )
