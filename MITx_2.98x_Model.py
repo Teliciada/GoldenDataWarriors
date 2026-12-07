@@ -70,7 +70,7 @@ MLP_PARAMETERS = {
 RF_PARAMETERS = {
     "n_estimators": 200,
     "max_features": "sqrt",
-    "min_samples_leaf": 6,
+    "min_samples_leaf": 8,
     "class_weight": "balanced_subsample",
     "n_jobs": -1,
     "random_state": 17,
