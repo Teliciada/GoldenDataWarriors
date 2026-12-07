@@ -42,7 +42,7 @@ skip_unknown_match_ups = True
 hyperparameter_optimization = False
 trim_possessions_to_fully_assigned = False
 
-input_pattern = "event_{}_labeled.csv"
+input_pattern = "*_labeled.csv" # "event_{}_labeled.csv"
 
 MODEL_PATH = os.path.join("models", "defensive_assignment_mlp.joblib")
 RF_MODEL_PATH = os.path.join("models", "defensive_assignment_random_forest.joblib")
@@ -135,10 +135,23 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
 
     frame_groups = {}
 
-    for (quarter, game_clock), frame in df.groupby(["quarter", "game_clock"], sort=False):
-        frame_groups[(quarter, game_clock)] = frame.copy()
+    # Group frames depending on whether the quarter column exists.
+    if "quarter" in df.columns:
+        for (quarter, game_clock), frame in df.groupby(
+            ["quarter", "game_clock"], sort=False
+        ):
+            frame_groups[(quarter, game_clock)] = frame.copy()
 
-    frame_keys = sorted(frame_groups.keys(), key=lambda x: (x[0], -x[1]))
+    else:
+        for game_clock, frame in df.groupby("game_clock", sort=False):
+            frame_groups[(1, game_clock)] = frame.copy()
+
+    # Sort frames chronologically within each quarter.
+    frame_keys = sorted(
+        frame_groups.keys(),
+        key=lambda x: (x[0], -x[1])
+    )
+
     frames = [frame_groups[key] for key in frame_keys]
 
     if not frames:
@@ -168,7 +181,7 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
         previous_frame = frames[i - 1]
         current_frame = frames[i]
 
-        quarter_changed = previous_frame["quarter"].iloc[0] != current_frame["quarter"].iloc[0]
+        quarter_changed = ("quarter" in df.columns and previous_frame["quarter"].iloc[0] != current_frame["quarter"].iloc[0])
         possession_changed = detect_possession_change(previous_frame, current_frame)
 
         if quarter_changed or possession_changed:
@@ -261,7 +274,13 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
 
             if not ball_rows.empty:
                 ball_row = ball_rows.iloc[0]
-                ball_xyz[t] = [ball_row["x_loc"], ball_row["y_loc"], ball_row["radius"]]
+                ball_radius = ball_row["radius"] if "radius" in ball_row.index else np.nan
+
+                ball_xyz[t] = [
+                    ball_row["x_loc"],
+                    ball_row["y_loc"],
+                    ball_radius
+                ]
 
             game_clock_array[t] = frame["game_clock"].iloc[0]
             shot_clock_array[t] = frame["shot_clock"].iloc[0]
@@ -450,28 +469,27 @@ if __name__ == "__main__":
 
     event_data = {}
 
-    search_pattern = os.path.join("data", input_pattern.format("*"))
+    search_pattern = os.path.join("data", input_pattern)
     matching_files = sorted(glob.glob(search_pattern))
-
-    event_pattern_regex = re.compile(
-        "^" + re.escape(input_pattern).replace(r"\{\}", r"(\d+)") + "$"
-    )
 
     for file_path in matching_files:
         filename = os.path.basename(file_path)
-        match = event_pattern_regex.match(filename)
 
-        if match is None:
-            continue
+        # Use the filename (without extension) as the event identifier.
+        event = os.path.splitext(filename)[0]
 
-        event = int(match.group(1))
         df = pd.read_csv(file_path)
-
         event_data[event] = df
-        print(f"Event {event}: {len(df)} rows, {df['game_clock'].nunique()} frames")
+
+        print(
+            f"Event {event}: {len(df)} rows, "
+            f"{df['game_clock'].nunique()} frames"
+        )
 
     if not event_data:
-        raise FileNotFoundError(f"No labeled event files found matching: {search_pattern}")
+        raise FileNotFoundError(
+            f"No labeled event files found matching: {search_pattern}"
+        )
 
     possession_data = []
     ground_truth_data = []
