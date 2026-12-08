@@ -70,25 +70,16 @@ MLP_PARAMETERS = {
 RF_PARAMETERS = {
     "n_estimators": 200,
     "max_features": "sqrt",
-    "min_samples_leaf": 8,
+    "max_depth": None, #10,
+    "min_samples_split": 5,
+    "min_samples_leaf": 8, #2,
+    "criterion": "gini",
     "class_weight": "balanced_subsample",
+    "bootstrap": True,
+    "max_samples": 0.9,
     "n_jobs": -1,
     "random_state": 17,
 }
-
-# RF_PARAMETERS = {
-#     "n_estimators": 300,
-#     "max_features": "sqrt",
-#     "max_depth": None, #10,
-#     "min_samples_split": 5,
-#     "min_samples_leaf": 4, #2,
-#     "criterion": "gini",
-#     "class_weight": "balanced_subsample",
-#     "bootstrap": True,
-#     "max_samples": 0.9,
-#     "n_jobs": -1,
-#     "random_state": 17,
-# }
 
 
 # =============================================================
