@@ -145,7 +145,7 @@ def create_features(tracking):
     defensive proximity, positioning relative to an ideal defensive location,
     and the degree of defensive pressure on an offensive player.
 
-    The 14 spatial features are:
+    The 12 spatial features are:
         0: Normalized horizontal distance between defender and offensive player.
         1: Normalized vertical distance between defender and offensive player.
         2: Normalized horizontal distance between defender and ideal defensive location.
@@ -154,16 +154,14 @@ def create_features(tracking):
         5: Normalized vertical distance between defender and ball.
         6: Normalized horizontal distance between defender and defended hoop.
         7: Normalized vertical distance between defender and defended hoop.
-        8: Euclidean distance between defender and offensive player, in feet.
-        9: Euclidean distance between defender and ideal defensive location, in feet.
-        10: Defender's distance rank among all defenders relative to the
-            offensive player (1 = closest).
-        11: Offensive player's distance rank among all offensive players
-            relative to the defender (1 = closest).
-        12: Binary indicator specifying whether at least two defenders are
-            within five feet of the offensive player.
-        13: Binary indicator specifying whether at least two defenders are
-            within one foot of the offensive player.
+        8: Defender's distance rank among all defenders relative to the
+           offensive player (1 = closest).
+        9: Offensive player's distance rank among all offensive players
+           relative to the defender (1 = closest).
+        10: Binary indicator specifying whether at least two defenders are
+            within three feet of the offensive player.
+        11: Binary indicator specifying whether at least two defenders are
+            within six feet of the offensive player.
 
     Horizontal distances are normalized by court length (94 feet), while
     vertical distances are normalized by court width (50 feet).
@@ -174,11 +172,11 @@ def create_features(tracking):
     The three temporal features capture similarities between offensive
     and defensive movement patterns and the progression of time:
 
-        14: Normalized velocity cross-correlation between the offensive
+        12: Normalized velocity cross-correlation between the offensive
             player and defender.
-        15: Normalized acceleration cross-correlation between the offensive
+        13: Normalized acceleration cross-correlation between the offensive
             player and defender.
-        16: Normalized game time, representing the relative position of
+        14: Normalized game time, representing the relative position of
             the current timestep within the tracking sequence.
 
     Velocity and acceleration cross-correlations compare the offensive
@@ -202,7 +200,7 @@ def create_features(tracking):
     Returns:
         np.ndarray: Combined spatial and temporal features for every
                     defender-offensive player pair, with shape
-                    (T, 5, 5, 17).
+                    (T, 5, 5, 15).
     """
 
     spatial_features = create_spatial_features(tracking)
@@ -241,35 +239,31 @@ def create_spatial_features(tracking):
            normalized by court length.
         7: Relative vertical distance between defender and defended hoop,
            normalized by court width.
-        8: Euclidean distance between defender and offensive player, in feet.
-        9: Euclidean distance between defender and ideal defensive location,
-           in feet.
-        10: Defender's distance rank for the corresponding offensive player,
-            calculated among all defenders (1 = closest).
-        11: Offensive player's distance rank for the corresponding defender,
-            calculated among all offensive players (1 = closest).
-        12: Binary indicator equal to 1 if at least two defenders are within
-            five feet of the offensive player, otherwise 0.
-        13: Binary indicator equal to 1 if at least two defenders are within
-            one foot of the offensive player, otherwise 0.
+        8: Defender's distance rank for the corresponding offensive player,
+           calculated among all defenders (1 = closest).
+        9: Offensive player's distance rank for the corresponding defender,
+           calculated among all offensive players (1 = closest).
+        10: Binary indicator equal to 1 if at least two defenders are within
+            three feet of the offensive player, otherwise 0.
+        11: Binary indicator equal to 1 if at least two defenders are within
+            six feet of the offensive player, otherwise 0.
 
     Relative horizontal distances are directionally adjusted according to
     the defended hoop, ensuring that the features have a consistent
     attacking-direction interpretation on both sides of the court.
 
-    The first eight features represent normalized relative coordinates.
-    The next two represent absolute Euclidean distances in feet, while
-    the remaining four describe defensive proximity and player rankings.
+    The first eight features represent normalized relative coordinates,
+    while the remaining four describe defensive proximity and player rankings.
 
     If ball coordinates are unavailable, the ball-relative features are
     assigned a default value of 1.0.
 
     Returns:
-        np.ndarray: Spatial feature array with shape (T, 5, 5, 14),
+        np.ndarray: Spatial feature array with shape (T, 5, 5, 12),
                     where T is the number of timesteps, the second
                     dimension represents defenders, the third dimension
                     represents offensive players, and the final dimension
-                    contains the 14 spatial features.
+                    contains the 12 spatial features.
     """
 
     defense_xy = tracking["defense_xy"]
@@ -283,7 +277,7 @@ def create_spatial_features(tracking):
     hoop_xy = infer_defended_hoop(defense_xy, offense_xy)
     defended_hoop_coeff = 1.0 if hoop_xy[0] == 5.25 else -1.0
 
-    features = np.full((T, n_defenders, n_offense, 14), np.nan, dtype=float)
+    features = np.full((T, n_defenders, n_offense, 12), np.nan, dtype=float)
 
     for t in range(T):
         current_defense_xy = defense_xy[t]
@@ -328,13 +322,6 @@ def create_spatial_features(tracking):
         y_distance = features[t, :, :, 1] * COURT_SIZE_Y
         distances = np.hypot(x_distance, y_distance)
 
-        ideal_x = features[t, :, :, 2] * COURT_SIZE_X
-        ideal_y = features[t, :, :, 3] * COURT_SIZE_Y
-        ideal_distances = np.hypot(ideal_x, ideal_y)
-
-        features[t, :, :, 8] = distances
-        features[t, :, :, 9] = ideal_distances
-
         for o in range(n_offense):
             defender_distances = distances[:, o]
 
@@ -342,15 +329,15 @@ def create_spatial_features(tracking):
                 distance = defender_distances[d]
 
                 if np.isfinite(distance):
-                    features[t, d, o, 10] = 1 + np.sum(defender_distances < distance)
-                    features[t, d, o, 11] = 1 + np.sum(distances[d, :] < distance)
+                    features[t, d, o, 8] = 1 + np.sum(defender_distances < distance)
+                    features[t, d, o, 9] = 1 + np.sum(distances[d, :] < distance)
 
             if np.isfinite(defender_distances).all():
-                within_five_feet = np.sum(defender_distances <= 5)
-                within_one_foot = np.sum(defender_distances <= 1)
+                within_three_feet = np.sum(defender_distances <= 3)
+                within_six_feet = np.sum(defender_distances <= 6)
 
-                features[t, :, o, 12] = 1 if within_five_feet >= 2 else 0
-                features[t, :, o, 13] = 1 if within_one_foot >= 2 else 0
+                features[t, :, o, 10] = 1 if within_three_feet >= 2 else 0
+                features[t, :, o, 11] = 1 if within_six_feet >= 2 else 0
 
     return features
 
@@ -525,7 +512,7 @@ def predict_ml_model(tracking, model, threshold=0.5, force_assignment=True):
     features = create_features(tracking)
     trained_feature_count = getattr(model, "n_features_in_", features.shape[-1])
 
-    if trained_feature_count in (11, 13, 15, 16):
+    if trained_feature_count in (10, 12, 14, 15):
         features = features[..., :trained_feature_count]
 
     T = features.shape[0]
@@ -761,4 +748,3 @@ def combine_predictions_temporal(cost_matrices, tracking, config):
             predictions[ids] = offensive_ids[states[selected_states]]
 
     return predictions
-
