@@ -1,0 +1,49 @@
+==================== Overall 5-fold CV results ====================
+Overall frame-weighted accuracy:
+Ideal defender location baseline: 0.8356155765722314
+Closest offensive player baseline: 0.8420324197370352
+MLP: 0.8499381382766792
+Random Forest: 0.8629186151362006
+Combined model: 0.8747037976807096
+MLP confusion matrix:
+[[183592   7156]
+ [  7156  40531]]
+Random Forest confusion matrix:
+[[184211   6537]
+ [  6537  41150]]
+Combined model confusion matrix:
+[[184773   5975]
+ [  5975  41712]]
+MLP out-of-fold ROC AUC: 0.9486
+Random Forest out-of-fold ROC AUC: 0.9556
+
+
+
+MLP_PARAMETERS = {
+    "hidden_layer_sizes": (12, 4),
+    "activation": "relu",
+    "solver": "adam",
+    "alpha": 0.015,
+    "learning_rate_init": 0.0005,
+    "max_iter": 1000,
+    "early_stopping": True,
+    "validation_fraction": 0.1,
+    "n_iter_no_change": 20,
+    "random_state": 17,
+}
+
+RF_PARAMETERS = {
+    "n_estimators": 200,
+    "max_features": "sqrt",
+    "max_depth": None, #10,
+    "min_samples_split": 5,
+    "min_samples_leaf": 8, #2,
+    "criterion": "gini",
+    "class_weight": "balanced_subsample",
+    "bootstrap": True,
+    "max_samples": 0.9,
+    "n_jobs": -1,
+    "random_state": 17,
+}
+
+{"switch_penalty_feet_seconds": 0.90, "minimum_assignment_seconds": 1.0}
