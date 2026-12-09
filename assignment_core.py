@@ -136,12 +136,142 @@ def predict_baseline_closest_offensive_player(tracking):
 # =============================================================
 
 def create_features(tracking):
+    """
+    Creates the complete feature representation for every defender-offensive
+    player pair by combining spatial and temporal information.
+
+    Spatial features describe the relative positioning of defenders,
+    offensive players, the ball, and the defended hoop. They also capture
+    defensive proximity, positioning relative to an ideal defensive location,
+    and the degree of defensive pressure on an offensive player.
+
+    The 14 spatial features are:
+        0: Normalized horizontal distance between defender and offensive player.
+        1: Normalized vertical distance between defender and offensive player.
+        2: Normalized horizontal distance between defender and ideal defensive location.
+        3: Normalized vertical distance between defender and ideal defensive location.
+        4: Normalized horizontal distance between defender and ball.
+        5: Normalized vertical distance between defender and ball.
+        6: Normalized horizontal distance between defender and defended hoop.
+        7: Normalized vertical distance between defender and defended hoop.
+        8: Euclidean distance between defender and offensive player, in feet.
+        9: Euclidean distance between defender and ideal defensive location, in feet.
+        10: Defender's distance rank among all defenders relative to the
+            offensive player (1 = closest).
+        11: Offensive player's distance rank among all offensive players
+            relative to the defender (1 = closest).
+        12: Binary indicator specifying whether at least two defenders are
+            within five feet of the offensive player.
+        13: Binary indicator specifying whether at least two defenders are
+            within one foot of the offensive player.
+
+    Horizontal distances are normalized by court length (94 feet), while
+    vertical distances are normalized by court width (50 feet).
+    Horizontal distances are directionally adjusted so that the defended
+    hoop is treated consistently regardless of which side of the court
+    the defense is protecting.
+
+    The three temporal features capture similarities between offensive
+    and defensive movement patterns and the progression of time:
+
+        14: Normalized velocity cross-correlation between the offensive
+            player and defender.
+        15: Normalized acceleration cross-correlation between the offensive
+            player and defender.
+        16: Normalized game time, representing the relative position of
+            the current timestep within the tracking sequence.
+
+    Velocity and acceleration cross-correlations compare the offensive
+    player's movement with the defender's movement 0.4 seconds (10 frames)
+    later. This fixed time lag captures delayed defensive reactions to
+    offensive movement. The correlations are calculated using a centered
+    four-second window around each timestep, clipped at possession
+    boundaries.
+
+    Velocity and acceleration are estimated from player tracking
+    coordinates using Savitzky-Golay filtering when sufficient frames
+    are available. The normalized cross-correlations measure the
+    similarity in movement direction and magnitude, with values generally
+    ranging from -1 to 1. Positive values indicate similar movement,
+    negative values indicate opposing movement, and values near zero
+    indicate little directional similarity.
+
+    Game time is normalized to the interval [0, 1], where 0 represents
+    the beginning and 1 represents the end of the tracking sequence.
+
+    Returns:
+        np.ndarray: Combined spatial and temporal features for every
+                    defender-offensive player pair, with shape
+                    (T, 5, 5, 17).
+    """
+
     spatial_features = create_spatial_features(tracking)
     temporal_features = create_temporal_features(tracking)
     return np.concatenate((spatial_features, temporal_features), axis=3)
 
 
 def create_spatial_features(tracking):
+    """
+    Creates spatial features for every defender-offensive player pair
+    at each timestep.
+
+    The spatial features characterize the relative positioning of each
+    defender with respect to an offensive player, the ball, the defended
+    hoop, and a predicted ideal defensive location.
+
+    The ideal defensive location is estimated as a weighted combination
+    of the offensive player's position, the ball position, and the defended
+    hoop position. When ball tracking information is unavailable, the
+    estimate is based on the offensive player's position and the hoop.
+
+    Feature order:
+        0: Relative horizontal distance between defender and offensive player,
+           normalized by court length.
+        1: Relative vertical distance between defender and offensive player,
+           normalized by court width.
+        2: Relative horizontal distance between defender and ideal defensive
+           location, normalized by court length.
+        3: Relative vertical distance between defender and ideal defensive
+           location, normalized by court width.
+        4: Relative horizontal distance between defender and ball,
+           normalized by court length.
+        5: Relative vertical distance between defender and ball,
+           normalized by court width.
+        6: Relative horizontal distance between defender and defended hoop,
+           normalized by court length.
+        7: Relative vertical distance between defender and defended hoop,
+           normalized by court width.
+        8: Euclidean distance between defender and offensive player, in feet.
+        9: Euclidean distance between defender and ideal defensive location,
+           in feet.
+        10: Defender's distance rank for the corresponding offensive player,
+            calculated among all defenders (1 = closest).
+        11: Offensive player's distance rank for the corresponding defender,
+            calculated among all offensive players (1 = closest).
+        12: Binary indicator equal to 1 if at least two defenders are within
+            five feet of the offensive player, otherwise 0.
+        13: Binary indicator equal to 1 if at least two defenders are within
+            one foot of the offensive player, otherwise 0.
+
+    Relative horizontal distances are directionally adjusted according to
+    the defended hoop, ensuring that the features have a consistent
+    attacking-direction interpretation on both sides of the court.
+
+    The first eight features represent normalized relative coordinates.
+    The next two represent absolute Euclidean distances in feet, while
+    the remaining four describe defensive proximity and player rankings.
+
+    If ball coordinates are unavailable, the ball-relative features are
+    assigned a default value of 1.0.
+
+    Returns:
+        np.ndarray: Spatial feature array with shape (T, 5, 5, 14),
+                    where T is the number of timesteps, the second
+                    dimension represents defenders, the third dimension
+                    represents offensive players, and the final dimension
+                    contains the 14 spatial features.
+    """
+
     defense_xy = tracking["defense_xy"]
     offense_xy = tracking["offense_xy"]
     ball_xyz = tracking["ball_xyz"]
@@ -226,6 +356,70 @@ def create_spatial_features(tracking):
 
 
 def create_temporal_features(tracking):
+    """
+    Creates temporal features for every defender-offensive player pair
+    at each timestep.
+
+    These features characterize the relationship between offensive and
+    defensive movement patterns over time. In particular, they measure
+    how closely a defender's movement corresponds to the movement of an
+    offensive player after a fixed time delay.
+
+    Player velocities and accelerations are derived from their tracking
+    coordinates. Savitzky-Golay filtering is used to estimate first-order
+    and second-order derivatives, respectively, providing smoothed
+    estimates of movement and changes in movement.
+
+    The offensive player's movement is compared with the defender's
+    movement 0.4 seconds (10 frames) later. This fixed lag captures
+    potential delayed defensive responses to offensive movement.
+
+    A centered four-second temporal window is used to calculate the
+    correlations at each timestep. The window is clipped at the beginning
+    and end of the tracking sequence, ensuring that correlations are
+    calculated only from available observations.
+
+    Feature order:
+        0: Normalized velocity cross-correlation.
+           Measures the similarity between the offensive player's velocity
+           and the defender's velocity 0.4 seconds later. It captures how
+           closely the defender follows the offensive player's movement
+           in terms of direction and magnitude.
+
+        1: Normalized acceleration cross-correlation.
+           Measures the similarity between the offensive player's
+           acceleration and the defender's acceleration 0.4 seconds later.
+           It captures how closely the defender responds to changes in
+           the offensive player's movement, including acceleration,
+           deceleration, and changes in movement direction.
+
+        2: Normalized time.
+           Represents the relative position of the current timestep within
+           the complete tracking sequence. Time is normalized to the
+           interval [0, 1], where 0 represents the beginning and 1 represents
+           the end of the sequence.
+
+    Both cross-correlations are calculated using normalized dot products
+    between the corresponding offensive and defensive motion vectors.
+    This normalization measures movement similarity independently of
+    the overall magnitude of the vectors.
+
+    Correlation values generally range from -1 to 1:
+        - Values close to 1 indicate similar movement patterns.
+        - Values close to -1 indicate opposing movement patterns.
+        - Values close to 0 indicate little directional similarity.
+
+    Missing or insufficient motion observations, as well as zero-norm
+    motion vectors, result in a correlation value of 0.
+
+    Returns:
+        np.ndarray: Temporal feature array with shape (T, 5, 5, 3),
+                    where T is the number of timesteps, the second
+                    dimension represents defenders, the third dimension
+                    represents offensive players, and the final dimension
+                    contains the three temporal features.
+    """
+
     defense_xy = np.asarray(tracking["defense_xy"], dtype=float)
     offense_xy = np.asarray(tracking["offense_xy"], dtype=float)
 
