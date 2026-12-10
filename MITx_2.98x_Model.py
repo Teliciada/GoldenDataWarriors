@@ -40,7 +40,6 @@ from sklearn.model_selection import KFold
 
 skip_unknown_match_ups = True
 hyperparameter_optimization = False
-trim_possessions_to_fully_assigned = False
 
 input_pattern = "*_labeled.csv" # "event_{}_labeled.csv"
 
@@ -367,10 +366,6 @@ def predict_random_forest(possession):
     return predict_ml_model(possession, model, force_assignment=True)
 
 
-
-
-
-
 def predict(possession):
     """Combine the two baselines, MLP, and Random Forest using normalized costs."""
     _, costs_ideal = predict_baseline_ideal_defender_location(possession)
@@ -406,33 +401,6 @@ def evaluate_possession(prediction, ground_truth):
         )
 
     return np.mean(prediction == ground_truth)
-
-
-def trim_possession_to_fully_assigned(possession, ground_truth):
-    """
-    Trim the beginning and end to the first/last fully assigned frame.
-    Invalid frames inside this interval are retained.
-    """
-    fully_assigned = np.all(ground_truth != -1, axis=1)
-    valid_indices = np.flatnonzero(fully_assigned)
-
-    if len(valid_indices) == 0:
-        return None, None
-
-    start = valid_indices[0]
-    end = valid_indices[-1] + 1
-
-    trimmed_possession = possession.copy()
-
-    frame_keys = [
-        "defense_xy", "offense_xy", "ball_xyz", "time",
-        "game_clock", "shot_clock", "block_id"
-    ]
-
-    for key in frame_keys:
-        trimmed_possession[key] = possession[key][start:end].copy()
-
-    return trimmed_possession, ground_truth[start:end].copy()
 
 
 def get_valid_defender_mask(ground_truth):
@@ -490,31 +458,11 @@ if __name__ == "__main__":
             df, event=event, gap_threshold=0.12
         )
 
-        discarded_possessions = 0
-
         for possession, ground_truth in zip(possessions, ground_truths):
-            if trim_possessions_to_fully_assigned:
-                possession_to_add, ground_truth_to_add = trim_possession_to_fully_assigned(
-                    possession, ground_truth
-                )
+            possession_data.append(possession)
+            ground_truth_data.append(ground_truth)
 
-                if possession_to_add is None:
-                    discarded_possessions += 1
-                    continue
-            else:
-                possession_to_add = possession
-                ground_truth_to_add = ground_truth
-
-            possession_data.append(possession_to_add)
-            ground_truth_data.append(ground_truth_to_add)
-
-        if trim_possessions_to_fully_assigned:
-            print(
-                f"Event {event}: {len(possessions)} original possessions, "
-                f"{discarded_possessions} discarded by trimming"
-            )
-        else:
-            print(f"Event {event}: {len(possessions)} possessions retained without trimming")
+        print(f"Event {event}: {len(possessions)} possessions retained")
 
     if len(possession_data) != len(ground_truth_data):
         raise ValueError("Possession and ground truth do not have the same length")
