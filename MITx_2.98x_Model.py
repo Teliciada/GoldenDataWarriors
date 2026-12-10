@@ -647,8 +647,8 @@ if __name__ == "__main__":
                 "the model requires positive and negative samples."
             )
 
-        model = create_mlp_pipeline()
-        model.fit(X_train, Y_train)
+        mpl_model = create_mlp_pipeline()
+        mpl_model.fit(X_train, Y_train)
 
         rf_model = create_random_forest_pipeline()
         rf_model.fit(X_train, Y_train)
@@ -683,7 +683,7 @@ if __name__ == "__main__":
             n_valid_defenders = int(np.sum(evaluation_mask))
 
             predictions, costs_mlp = predict_ml_model(
-                possession, model, threshold=threshold, force_assignment=True
+                possession, mpl_model, threshold=threshold, force_assignment=True
             )
 
             predictions_rf, costs_rf = predict_ml_model(
@@ -786,7 +786,7 @@ if __name__ == "__main__":
             frame_features = features.reshape(T, 25, features.shape[-1])
             flat_frame_features = frame_features.reshape(-1, frame_features.shape[-1])
 
-            matchup_probabilities = model.predict_proba(flat_frame_features)[:, 1].reshape(T, 5, 5)
+            matchup_probabilities = mpl_model.predict_proba(flat_frame_features)[:, 1].reshape(T, 5, 5)
             matchup_probabilities_rf = rf_model.predict_proba(flat_frame_features)[:, 1].reshape(T, 5, 5)
 
             fold_y_score.append(matchup_probabilities[evaluation_mask].reshape(-1))
@@ -948,8 +948,8 @@ if __name__ == "__main__":
                 current_parameters = MLP_PARAMETERS.copy()
                 current_parameters.update(candidate_parameters)
 
-                model = create_mlp_pipeline(current_parameters)
-                model.fit(X_train, Y_train)
+                mpl_model = create_mlp_pipeline(current_parameters)
+                mpl_model.fit(X_train, Y_train)
 
                 fold_correct = 0
                 fold_total = 0
@@ -961,7 +961,7 @@ if __name__ == "__main__":
                     evaluation_mask = get_valid_defender_mask(ground_truth)
 
                     predictions, _ = predict_ml_model(
-                        possession, model, threshold=threshold, force_assignment=True
+                        possession, mpl_model, threshold=threshold, force_assignment=True
                     )
 
                     correct = np.sum((predictions == ground_truth)[evaluation_mask])
