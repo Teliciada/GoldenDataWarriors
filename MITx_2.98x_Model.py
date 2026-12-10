@@ -71,7 +71,7 @@ RF_PARAMETERS = {
     "n_estimators": 200,
     "max_features": "sqrt",
     "max_depth": None, #10,
-    "min_samples_split": 5,
+    "min_samples_split": 16,
     "min_samples_leaf": 8, #2,
     "criterion": "gini",
     "class_weight": "balanced_subsample",

@@ -36,7 +36,7 @@ RF_PARAMETERS = {
     "n_estimators": 200,
     "max_features": "sqrt",
     "max_depth": None, #10,
-    "min_samples_split": 5,
+    "min_samples_split": 16,
     "min_samples_leaf": 8, #2,
     "criterion": "gini",
     "class_weight": "balanced_subsample",
@@ -46,4 +46,4 @@ RF_PARAMETERS = {
     "random_state": 17,
 }
 
-{"switch_penalty_feet_seconds": 0.90, "minimum_assignment_seconds": 1.0}
+{"switch_penalty_feet_seconds": 0.90, "minimum_assignment_seconds": 1.5}
