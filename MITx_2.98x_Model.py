@@ -1,8 +1,5 @@
 """Training and evaluation entry point for defensive assignment models."""
 from assignment_core import (
-    infer_defended_hoop,
-    predict_defender_location,
-    normalize_cost_matrix,
     predict_baseline_ideal_defender_location,
     predict_baseline_closest_offensive_player,
     predict_ml_model,
@@ -12,7 +9,6 @@ from assignment_core import (
 
 import os
 import glob
-import re
 import joblib
 import numpy as np
 import pandas as pd
@@ -22,8 +18,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from functools import lru_cache
-from scipy.optimize import linear_sum_assignment
-from scipy.signal import savgol_filter
 
 from sklearn.neural_network import MLPClassifier
 from sklearn.ensemble import RandomForestClassifier
@@ -309,24 +303,6 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
 
 
 # =============================================================
-# HOOP AND IDEAL DEFENDER LOCATION
-# =============================================================
-
-
-
-
-
-# =============================================================
-# BASELINE PREDICTIONS
-# =============================================================
-
-
-
-
-
-
-
-# =============================================================
 # MODEL LOADING AND PREDICTION
 # =============================================================
 
@@ -380,16 +356,6 @@ def predict(possession):
 
 
 # =============================================================
-# FEATURE ENGINEERING
-# =============================================================
-
-
-
-
-
-
-
-# =============================================================
 # EVALUATION AND POSSESSION FILTERING
 # =============================================================
 
@@ -430,6 +396,7 @@ if __name__ == "__main__":
 
     search_pattern = os.path.join("data", input_pattern)
     matching_files = sorted(glob.glob(search_pattern))
+    total_frames = 0
 
     for file_path in matching_files:
         filename = os.path.basename(file_path)
@@ -440,15 +407,22 @@ if __name__ == "__main__":
         df = pd.read_csv(file_path)
         event_data[event] = df
 
+        n_frames = df["game_clock"].nunique()
+        total_frames += n_frames
+
         print(
             f"Event {event}: {len(df)} rows, "
-            f"{df['game_clock'].nunique()} frames"
+            f"{n_frames} frames"
         )
 
     if not event_data:
         raise FileNotFoundError(
             f"No labeled event files found matching: {search_pattern}"
         )
+    else:
+        print("=" * 50)
+        print(f"Total number of frames across all events: {total_frames}")
+        print("=" * 50)
 
     possession_data = []
     ground_truth_data = []
