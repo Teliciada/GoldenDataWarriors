@@ -332,7 +332,7 @@ def create_possession_input_and_label_data(df, event=None, gap_threshold=0.12):
 # =============================================================
 
 @lru_cache(maxsize=1)
-def load_trained_model():
+def load_trained_mlp_model():
     if not os.path.isfile(MODEL_PATH):
         raise FileNotFoundError(
             f"No trained MLP model found at: {MODEL_PATH}. "
@@ -357,7 +357,7 @@ def load_trained_rf_model():
 
 def predict_mlp_model(possession):
     """Load the saved MLP model and return predictions and costs."""
-    model = load_trained_model()
+    model = load_trained_mlp_model()
     return predict_ml_model(possession, model, force_assignment=True)
 
 
